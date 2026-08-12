@@ -1,0 +1,4 @@
+.venv
+trips.db
+secrets.txt
+__pycache__

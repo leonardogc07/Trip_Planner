@@ -1,0 +1,772 @@
+"""
+app.py — Trip Planner: mobile-first collaborative vacation planning.
+
+Run locally:
+    streamlit run app.py
+
+v1 scope (see README.md for full notes / roadmap):
+  * Collaborative itinerary planning for a trip (add/edit/delete events).
+  * Invite-only access: an owner pre-authorizes phone numbers; a guest
+    joins with the trip's invite code + a matching phone number.
+  * Calendar "sync" via .ics export (per event and full itinerary) plus
+    one-click "Add to Google Calendar" links.
+"""
+
+import datetime
+import html
+
+import streamlit as st
+
+import db
+import ics_utils
+import cloud_sync
+from styles import CATEGORY_META, inject as inject_css
+
+st.set_page_config(
+    page_title="Trip Planner",
+    page_icon="🧳",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+
+@st.cache_resource
+def _bootstrap():
+    """
+    Runs exactly once per server process (not per browser session, not
+    per rerun) thanks to st.cache_resource. Restores the last GitHub-
+    backed copy of the database — if cloud backup isn't configured this
+    is a no-op and we just use whatever's on local disk.
+    """
+    cloud_sync.pull_db(db.DB_PATH)
+    db.init_db()
+    return True
+
+
+_bootstrap()
+inject_css(st)
+
+AUTO_REFRESH_SECONDS = 6
+
+
+# ==========================================================================
+# Session state
+# ==========================================================================
+
+def _init_state():
+    defaults = {
+        "phone": None,          # normalized phone of the signed-in person
+        "name": "",             # their display name
+        "session_token": None,  # "remember me" token mirrored into the URL
+        "trip_id": None,        # currently open trip
+        "edit_event_id": None,  # event being edited, if any
+        "confirm_delete_id": None,
+        "flash": None,          # (level, message) shown once after a rerun
+    }
+    for k, v in defaults.items():
+        st.session_state.setdefault(k, v)
+
+
+_init_state()
+
+
+def _restore_session_from_url():
+    """
+    Streamlit's session_state lives only as long as the browser tab's
+    connection to the server — a manual page reload starts a brand-new
+    one and would normally force the person to re-enter their phone
+    number every time. To make login "sticky" across reloads, the login
+    token (and, while inside a trip, the trip id) are mirrored into the
+    page's URL query params, which the browser *does* keep across a
+    reload. On a fresh session with no session_state yet, we look for
+    that token in the URL and use it to log the person back in
+    automatically.
+    """
+    if st.session_state["phone"]:
+        return  # already logged in this session — nothing to restore
+    token = st.query_params.get("s")
+    if not token:
+        return
+    sess = db.get_session(token)
+    if not sess:
+        st.query_params.clear()  # stale/invalid link — don't keep pointing at it
+        return
+    st.session_state["phone"] = sess["phone"]
+    st.session_state["name"] = sess["name"]
+    st.session_state["session_token"] = token
+
+    trip_param = st.query_params.get("t")
+    if trip_param:
+        try:
+            trip_id = int(trip_param)
+        except ValueError:
+            trip_id = None
+        if trip_id and db.is_active_member(trip_id, sess["phone"]):
+            st.session_state["trip_id"] = trip_id
+        else:
+            del st.query_params["t"]
+
+
+def _sync_trip_url():
+    """Keep the URL's trip id in sync with session_state so a reload reopens the same trip."""
+    if st.session_state.get("trip_id"):
+        st.query_params["t"] = str(st.session_state["trip_id"])
+    elif "t" in st.query_params:
+        del st.query_params["t"]
+
+
+_restore_session_from_url()
+
+
+def flash(level, message):
+    st.session_state["flash"] = (level, message)
+
+
+def show_flash():
+    if st.session_state["flash"]:
+        level, message = st.session_state["flash"]
+        getattr(st, level)(message)
+        st.session_state["flash"] = None
+
+
+# ==========================================================================
+# Small helpers
+# ==========================================================================
+
+def fmt_time(iso_dt: str) -> str:
+    t = datetime.datetime.fromisoformat(iso_dt)
+    hour12 = t.strftime("%I").lstrip("0") or "12"
+    return f"{hour12}:{t.strftime('%M %p')}"
+
+
+def fmt_date_heading(d: datetime.date) -> str:
+    day = str(d.day)
+    return d.strftime(f"%A, %b {day}")
+
+
+def parse_date_part(iso_dt: str) -> datetime.date:
+    return datetime.datetime.fromisoformat(iso_dt).date()
+
+
+def combine(date_val: datetime.date, time_val: datetime.time) -> str:
+    return datetime.datetime.combine(date_val, time_val).isoformat(timespec="minutes")
+
+
+def trip_date_range_label(trip: dict) -> str:
+    s, e = trip.get("start_date"), trip.get("end_date")
+    if s and e:
+        return f"{s} → {e}"
+    if s:
+        return f"Starts {s}"
+    return "Dates TBD"
+
+
+def esc(text) -> str:
+    """Escape user-supplied text before it goes into an unsafe_allow_html block."""
+    return html.escape(str(text)) if text else ""
+
+
+# ==========================================================================
+# Screen: identify (phone + name gate)
+# ==========================================================================
+
+def render_identify():
+    st.markdown(
+        """
+        <div class="tp-hero">
+            <h1>🧳 Trip Planner</h1>
+            <p>Plan trips together — invite-only, no chaos.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    show_flash()
+
+    st.markdown("##### Who's this?")
+    st.caption(
+        "Enter your phone number so we can check it against trips you've "
+        "been invited to — this is how the app keeps trips private to your group."
+    )
+    with st.form("identify_form", clear_on_submit=False):
+        phone = st.text_input("Phone number", placeholder="e.g. (415) 555-0100")
+        name = st.text_input("Your name", placeholder="e.g. Alex")
+        submitted = st.form_submit_button("Continue", type="primary", use_container_width=True)
+
+    if submitted:
+        if not db.is_valid_phone(phone):
+            st.error("Please enter a valid phone number.")
+        elif not name.strip():
+            st.error("Please enter your name.")
+        else:
+            norm_phone = db.normalize_phone(phone)
+            clean_name = name.strip()
+            st.session_state["phone"] = norm_phone
+            st.session_state["name"] = clean_name
+            token = db.create_session(norm_phone, clean_name)
+            st.session_state["session_token"] = token
+            st.query_params["s"] = token
+            st.rerun()
+
+
+# ==========================================================================
+# Screen: trip picker (my trips / join / create)
+# ==========================================================================
+
+def render_trip_picker():
+    trips = db.get_trips_for_phone(st.session_state["phone"])
+
+    st.markdown(
+        f"""
+        <div class="tp-hero">
+            <h1>👋 Hi, {esc(st.session_state['name'])}</h1>
+            <p>Here's your trip planner.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    show_flash()
+
+    top = st.columns([3, 1])
+    with top[1]:
+        if st.button("Log out", use_container_width=True):
+            db.delete_session(st.session_state.get("session_token"))
+            st.session_state["phone"] = None
+            st.session_state["name"] = ""
+            st.session_state["session_token"] = None
+            st.session_state["trip_id"] = None
+            st.query_params.clear()
+            st.rerun()
+
+    tab_labels = ["My Trips", "Join a Trip", "Start a Trip"]
+    tabs = st.tabs(tab_labels)
+
+    with tabs[0]:
+        if not trips:
+            st.markdown(
+                """
+                <div class="tp-empty">
+                    <span class="tp-empty-emoji">🗺️</span>
+                    No trips yet. Join one with an invite code, or start your own.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        for trip in trips:
+            with st.container():
+                st.markdown('<div class="tp-card">', unsafe_allow_html=True)
+                cols = st.columns([4, 2])
+                with cols[0]:
+                    st.markdown(f"**{trip['name']}**")
+                    sub = trip.get("destination") or ""
+                    st.caption(f"{sub + ' · ' if sub else ''}{trip_date_range_label(trip)}")
+                    role_class = "tp-pill-owner" if trip["role"] == "owner" else "tp-pill-joined"
+                    role_label = "Owner" if trip["role"] == "owner" else "Member"
+                    st.markdown(
+                        f'<span class="tp-pill {role_class}">{role_label}</span>',
+                        unsafe_allow_html=True,
+                    )
+                with cols[1]:
+                    if st.button("Open →", key=f"open_{trip['id']}", use_container_width=True):
+                        st.session_state["trip_id"] = trip["id"]
+                        _sync_trip_url()
+                        st.rerun()
+                st.markdown("</div>", unsafe_allow_html=True)
+
+    with tabs[1]:
+        st.caption("Got an invite code from your trip organizer? Enter it below.")
+        with st.form("join_form"):
+            code = st.text_input("Invite code", placeholder="e.g. F2HN6K").upper()
+            join_submit = st.form_submit_button("Join trip", type="primary", use_container_width=True)
+        if join_submit:
+            ok, msg, trip_id = db.join_trip(code, st.session_state["phone"], st.session_state["name"])
+            if ok:
+                st.session_state["trip_id"] = trip_id
+                _sync_trip_url()
+                flash("success", msg)
+                st.rerun()
+            else:
+                st.error(msg)
+
+    with tabs[2]:
+        st.caption("Create a new trip and invite your travel crew.")
+        with st.form("create_form"):
+            name_ = st.text_input("Trip name", placeholder="e.g. Lisbon Getaway")
+            destination = st.text_input("Destination (optional)", placeholder="e.g. Lisbon, Portugal")
+            dcols = st.columns(2)
+            with dcols[0]:
+                start_date = st.date_input("Start date", value=None, format="YYYY-MM-DD")
+            with dcols[1]:
+                end_date = st.date_input("End date", value=None, format="YYYY-MM-DD")
+            create_submit = st.form_submit_button("Create trip", type="primary", use_container_width=True)
+        if create_submit:
+            if not name_.strip():
+                st.error("Give your trip a name.")
+            elif start_date and end_date and end_date < start_date:
+                st.error("End date can't be before the start date.")
+            else:
+                trip_id, code = db.create_trip(
+                    name_, destination,
+                    start_date.isoformat() if start_date else None,
+                    end_date.isoformat() if end_date else None,
+                    st.session_state["phone"], st.session_state["name"],
+                )
+                st.session_state["trip_id"] = trip_id
+                _sync_trip_url()
+                flash("success", f"Trip created! Invite code: {code}")
+                st.rerun()
+
+
+# ==========================================================================
+# Trip workspace
+# ==========================================================================
+
+def render_event_form(trip_id, existing=None):
+    """Shared add/edit form. `existing` is an event dict when editing."""
+    is_edit = existing is not None
+    cats = list(CATEGORY_META.keys())
+    cat_labels = [f"{CATEGORY_META[c]['icon']} {CATEGORY_META[c]['label']}" for c in cats]
+
+    default_cat_idx = cats.index(existing["category"]) if is_edit else 0
+    default_title = existing["title"] if is_edit else ""
+    default_location = existing.get("location") or "" if is_edit else ""
+    default_notes = existing.get("notes") or "" if is_edit else ""
+    default_all_day = bool(existing["all_day"]) if is_edit else False
+
+    if is_edit:
+        s_dt = datetime.datetime.fromisoformat(existing["start_dt"])
+        default_start_date, default_start_time = s_dt.date(), s_dt.time()
+        if existing.get("end_dt"):
+            e_dt = datetime.datetime.fromisoformat(existing["end_dt"])
+            default_end_date, default_end_time = e_dt.date(), e_dt.time()
+        else:
+            default_end_date, default_end_time = None, None
+    else:
+        default_start_date, default_start_time = datetime.date.today(), datetime.time(9, 0)
+        default_end_date, default_end_time = None, None
+
+    form_key = f"event_form_{existing['id']}" if is_edit else "event_form_new"
+    with st.form(form_key):
+        title = st.text_input("What is it?", value=default_title, placeholder="e.g. Flight to Lisbon")
+        cat_idx = st.selectbox("Category", range(len(cats)), format_func=lambda i: cat_labels[i], index=default_cat_idx)
+        category = cats[cat_idx]
+
+        all_day = st.checkbox("All-day / multi-day (no specific time)", value=default_all_day)
+
+        if all_day:
+            start_date = st.date_input("Start date", value=default_start_date)
+            end_date = st.date_input("End date (optional)", value=default_end_date)
+            start_time = end_time = None
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                start_date = st.date_input("Date", value=default_start_date)
+                start_time = st.time_input("Start time", value=default_start_time)
+            with c2:
+                include_end = st.checkbox("Add an end time", value=existing is not None and existing.get("end_dt") is not None)
+                end_time = st.time_input("End time", value=default_end_time or datetime.time(10, 0)) if include_end else None
+            end_date = start_date
+
+        location = st.text_input("Location (optional)", value=default_location, placeholder="e.g. JFK Airport")
+        notes = st.text_area("Notes (optional)", value=default_notes, placeholder="Confirmation #, notes for the group…")
+
+        cols = st.columns(2) if is_edit else [None]
+        if is_edit:
+            with cols[0]:
+                save = st.form_submit_button("Save changes", type="primary", use_container_width=True)
+            with cols[1]:
+                cancel = st.form_submit_button("Cancel", use_container_width=True)
+        else:
+            save = st.form_submit_button("Add to itinerary", type="primary", use_container_width=True)
+            cancel = False
+
+    if cancel:
+        st.session_state["edit_event_id"] = None
+        st.rerun()
+
+    if save:
+        if not title.strip():
+            st.error("Give this event a title.")
+            return
+
+        if all_day:
+            start_iso = datetime.datetime.combine(start_date, datetime.time(0, 0)).isoformat(timespec="minutes")
+            end_iso = None
+            if end_date:
+                if end_date < start_date:
+                    st.error("End date can't be before the start date.")
+                    return
+                end_iso = datetime.datetime.combine(end_date, datetime.time(0, 0)).isoformat(timespec="minutes")
+        else:
+            start_iso = combine(start_date, start_time)
+            end_iso = combine(end_date, end_time) if end_time else None
+            if end_iso and end_iso <= start_iso:
+                st.error("End time should be after the start time.")
+                return
+
+        actor = st.session_state["phone"]
+        if is_edit:
+            ok, msg = db.update_event(
+                existing["id"], trip_id, actor, title, category, start_iso, end_iso,
+                all_day, location, notes,
+            )
+            if ok:
+                st.session_state["edit_event_id"] = None
+                st.toast(msg, icon="✅")
+            else:
+                st.error(msg)
+        else:
+            ok, msg, _ = db.add_event(
+                trip_id, actor, title, category, start_iso, end_iso, all_day,
+                location, notes, st.session_state["name"],
+            )
+            if ok:
+                st.toast(msg, icon="✅")
+            else:
+                st.error(msg)
+        st.rerun()
+
+
+@st.fragment(run_every=AUTO_REFRESH_SECONDS)
+def render_itinerary_tab(trip_id):
+    """
+    Wrapped in a fragment so it:
+      (a) auto-reruns every AUTO_REFRESH_SECONDS to pick up events/votes
+          added by other people, without reloading the whole page or
+          resetting scroll position, and
+      (b) makes votes/edits/deletes feel instant, since a click inside a
+          fragment only reruns the fragment, not the entire app.
+    """
+    events = db.get_events(trip_id)
+    votes = db.get_vote_summary(trip_id, st.session_state["phone"])
+
+    if st.session_state["edit_event_id"]:
+        existing = db.get_event(st.session_state["edit_event_id"], trip_id)
+        if existing:
+            st.markdown("##### ✏️ Edit event")
+            render_event_form(trip_id, existing=existing)
+            st.divider()
+        else:
+            st.session_state["edit_event_id"] = None
+
+    top_row = st.columns([3, 1])
+    with top_row[0]:
+        st.caption(f"🔄 Updates automatically every {AUTO_REFRESH_SECONDS}s")
+    with top_row[1]:
+        st.button("↻", key="manual_refresh", help="Refresh now", use_container_width=True)
+        # No handler needed: any click inside this fragment reruns it immediately.
+
+    if not events:
+        st.markdown(
+            """
+            <div class="tp-empty">
+                <span class="tp-empty-emoji">📭</span>
+                Nothing on the itinerary yet. Add your first event in the
+                <b>Add Event</b> tab.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    grouped = {}
+    for e in events:
+        d = parse_date_part(e["start_dt"])
+        grouped.setdefault(d, []).append(e)
+
+    for d in sorted(grouped.keys()):
+        st.markdown(
+            f'<div class="tp-day-heading">{fmt_date_heading(d)}<span class="tp-day-line"></span></div>',
+            unsafe_allow_html=True,
+        )
+        for e in grouped[d]:
+            meta = CATEGORY_META.get(e["category"], CATEGORY_META["other"])
+            if e["all_day"]:
+                when = "All day"
+                if e.get("end_dt"):
+                    end_d = parse_date_part(e["end_dt"])
+                    if end_d != d:
+                        when = f"All day → {end_d.strftime('%b')} {end_d.day}"
+            else:
+                when = fmt_time(e["start_dt"])
+                if e.get("end_dt"):
+                    when += f" – {fmt_time(e['end_dt'])}"
+
+            loc = f" · 📍 {esc(e['location'])}" if e.get("location") else ""
+            notes_html = f'<div class="tp-notes">{esc(e["notes"])}</div>' if e.get("notes") else ""
+
+            st.markdown(
+                f"""
+                <div class="tp-event" style="--tp-cat-color:{meta['color']}">
+                    <div class="tp-emoji">{meta['icon']}</div>
+                    <div class="tp-body">
+                        <div class="tp-title">{esc(e['title'])}</div>
+                        <div class="tp-meta">{when}{loc}</div>
+                        {notes_html}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            v = votes.get(e["id"], {"up": 0, "down": 0, "my_vote": 0})
+            action_cols = st.columns([1, 1, 1, 1])
+            with action_cols[0]:
+                up_type = "primary" if v["my_vote"] == 1 else "secondary"
+                if st.button(f"👍 {v['up']}", key=f"up_{e['id']}", type=up_type, use_container_width=True):
+                    next_val = 0 if v["my_vote"] == 1 else 1
+                    ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
+                    if not ok:
+                        st.toast(msg, icon="⚠️")
+                    st.rerun()
+            with action_cols[1]:
+                down_type = "primary" if v["my_vote"] == -1 else "secondary"
+                if st.button(f"👎 {v['down']}", key=f"down_{e['id']}", type=down_type, use_container_width=True):
+                    next_val = 0 if v["my_vote"] == -1 else -1
+                    ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
+                    if not ok:
+                        st.toast(msg, icon="⚠️")
+                    st.rerun()
+            with action_cols[2]:
+                if st.button("✏️", key=f"edit_{e['id']}", use_container_width=True, help="Edit"):
+                    st.session_state["edit_event_id"] = e["id"]
+                    st.session_state["confirm_delete_id"] = None
+                    st.rerun()
+            with action_cols[3]:
+                if st.button("🗑️", key=f"del_{e['id']}", use_container_width=True, help="Delete"):
+                    st.session_state["confirm_delete_id"] = e["id"]
+                    st.rerun()
+
+            if st.session_state["confirm_delete_id"] == e["id"]:
+                st.warning(f"Delete **{e['title']}**? This can't be undone.")
+                cc = st.columns(2)
+                with cc[0]:
+                    if st.button("Yes, delete", key=f"confirm_del_{e['id']}", type="primary", use_container_width=True):
+                        ok, msg = db.delete_event(e["id"], trip_id, st.session_state["phone"])
+                        st.session_state["confirm_delete_id"] = None
+                        st.toast(msg, icon="✅" if ok else "⚠️")
+                        st.rerun()
+                with cc[1]:
+                    if st.button("Cancel", key=f"cancel_del_{e['id']}", use_container_width=True):
+                        st.session_state["confirm_delete_id"] = None
+                        st.rerun()
+
+            st.write("")
+
+
+def render_add_tab(trip_id):
+    st.markdown("##### Add something to the itinerary")
+    render_event_form(trip_id)
+
+
+@st.fragment(run_every=AUTO_REFRESH_SECONDS)
+def render_members_tab(trip_id):
+    # Fetched fresh on every call (not passed in from the outer script) —
+    # required for a fragment, since its auto-refresh reruns only this
+    # function, not the outer script that would otherwise re-fetch these.
+    trip = db.get_trip(trip_id)
+    if not trip:
+        return
+    is_owner = db.get_member(trip_id, st.session_state["phone"])["role"] == "owner"
+    members = db.get_members(trip_id)
+
+    st.markdown("##### Invite code")
+    st.code(trip["invite_code"], language=None)
+    st.caption("Share this code with people already on your invite list — they'll enter it plus their phone number to join.")
+
+    st.markdown("##### Who's on this trip")
+    for m in members:
+        cols = st.columns([3, 1.4, 1])
+        with cols[0]:
+            st.markdown(f"**{m['name']}**")
+            st.caption(m["phone"])
+        with cols[1]:
+            if m["role"] == "owner":
+                st.markdown('<span class="tp-pill tp-pill-owner">Owner</span>', unsafe_allow_html=True)
+            elif m["status"] == "joined":
+                st.markdown('<span class="tp-pill tp-pill-joined">Joined</span>', unsafe_allow_html=True)
+            else:
+                st.markdown('<span class="tp-pill tp-pill-invited">Invited</span>', unsafe_allow_html=True)
+        with cols[2]:
+            if is_owner and m["role"] != "owner":
+                if st.button("Remove", key=f"rm_{m['id']}", use_container_width=True):
+                    db.remove_member(trip_id, m["phone"])
+                    st.toast(f"Removed {m['name']}.", icon="✅")
+                    st.rerun()
+
+    if is_owner:
+        st.divider()
+        st.markdown("##### Invite someone")
+        st.caption("Add their phone number now — they'll be able to join with the invite code once you've added them.")
+        with st.form("invite_form"):
+            new_phone = st.text_input("Their phone number")
+            new_name = st.text_input("Their name")
+            invite_submit = st.form_submit_button("Add to invite list", type="primary", use_container_width=True)
+        if invite_submit:
+            if not db.is_valid_phone(new_phone):
+                st.error("Enter a valid phone number.")
+            elif not new_name.strip():
+                st.error("Enter a name.")
+            else:
+                ok, msg = db.invite_member(trip_id, new_phone, new_name)
+                if ok:
+                    st.toast(msg, icon="✅")
+                else:
+                    st.error(msg)
+                st.rerun()
+
+        st.divider()
+        with st.expander("⚙️ Trip settings"):
+            with st.form("trip_settings_form"):
+                t_name = st.text_input("Trip name", value=trip["name"])
+                t_dest = st.text_input("Destination", value=trip.get("destination") or "")
+                c1, c2 = st.columns(2)
+                with c1:
+                    t_start = st.date_input(
+                        "Start date",
+                        value=datetime.date.fromisoformat(trip["start_date"]) if trip.get("start_date") else None,
+                    )
+                with c2:
+                    t_end = st.date_input(
+                        "End date",
+                        value=datetime.date.fromisoformat(trip["end_date"]) if trip.get("end_date") else None,
+                    )
+                save_settings = st.form_submit_button("Save", type="primary", use_container_width=True)
+            if save_settings:
+                if not t_name.strip():
+                    st.error("Trip name can't be empty.")
+                elif t_start and t_end and t_end < t_start:
+                    st.error("End date can't be before the start date.")
+                else:
+                    db.update_trip(
+                        trip_id, t_name, t_dest,
+                        t_start.isoformat() if t_start else None,
+                        t_end.isoformat() if t_end else None,
+                    )
+                    st.toast("Trip details updated.", icon="✅")
+                    st.rerun()
+
+
+def render_sync_tab(trip_id, trip):
+    events = db.get_events(trip_id)
+    st.markdown("##### Sync to your calendar")
+    st.caption(
+        "Export the full itinerary as a calendar file you can import into "
+        "Apple Calendar, Google Calendar, or Outlook. Re-download anytime "
+        "to pick up new changes."
+    )
+
+    if events:
+        full_ics = ics_utils.build_ics(events, calendar_name=trip["name"])
+        st.download_button(
+            "⬇️ Download full itinerary (.ics)",
+            data=full_ics,
+            file_name=f"{trip['name'].strip().replace(' ', '_') or 'trip'}_itinerary.ics",
+            mime="text/calendar",
+            type="primary",
+            use_container_width=True,
+        )
+
+        st.divider()
+        st.markdown("##### Or sync one event at a time")
+        for e in events:
+            meta = CATEGORY_META.get(e["category"], CATEGORY_META["other"])
+            with st.container():
+                st.markdown(f"**{meta['icon']} {e['title']}**")
+                single_ics = ics_utils.build_ics([e], calendar_name=e["title"])
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.download_button(
+                        ".ics file", data=single_ics,
+                        file_name=f"{e['title'].strip().replace(' ', '_') or 'event'}.ics",
+                        mime="text/calendar", key=f"ics_{e['id']}", use_container_width=True,
+                    )
+                with c2:
+                    st.link_button(
+                        "Google Calendar", ics_utils.google_calendar_link(e),
+                        use_container_width=True,
+                    )
+                st.write("")
+    else:
+        st.info("Add some events first, then export them here.")
+
+    st.divider()
+    render_cloud_backup_section()
+
+
+def render_cloud_backup_section():
+    st.markdown("##### Cloud data backup")
+    if cloud_sync.enabled():
+        last_ok = cloud_sync.last_backup_ok_flag()
+        if last_ok is True:
+            st.success("☁️ Connected — your changes are being backed up to GitHub.")
+        elif last_ok is False:
+            st.warning("☁️ Connected, but the last backup attempt failed. Your data is still safe locally.")
+        else:
+            st.info("☁️ Connected to GitHub backup.")
+        if st.button("Back up now", use_container_width=True):
+            ok = cloud_sync.push_db(db.DB_PATH, message="Manual backup")
+            cloud_sync.last_backup_ok_flag(ok)
+            flash("success" if ok else "error", "Backup saved to GitHub." if ok else "Backup failed — see logs.")
+            st.rerun()
+    else:
+        st.caption(
+            "Not configured. On Streamlit Community Cloud, local data is lost on "
+            "redeploy unless you connect a GitHub-backed backup — see README.md "
+            "for the two-minute setup (a repo + a token in your app's Secrets)."
+        )
+
+
+def render_trip_workspace():
+    trip_id = st.session_state["trip_id"]
+    trip = db.get_trip(trip_id)
+
+    if not trip or not db.is_active_member(trip_id, st.session_state["phone"]):
+        st.session_state["trip_id"] = None
+        _sync_trip_url()
+        flash("warning", "You no longer have access to that trip.")
+        st.rerun()
+        return
+
+    back_col, _ = st.columns([1, 3])
+    with back_col:
+        if st.button("← My trips"):
+            st.session_state["trip_id"] = None
+            st.session_state["edit_event_id"] = None
+            st.session_state["confirm_delete_id"] = None
+            _sync_trip_url()
+            st.rerun()
+
+    dest = f" · {esc(trip['destination'])}" if trip.get("destination") else ""
+    st.markdown(
+        f"""
+        <div class="tp-hero">
+            <h1>🧭 {esc(trip['name'])}</h1>
+            <p>{esc(trip_date_range_label(trip))}{dest}</p>
+            <span class="tp-code">Invite code: {esc(trip['invite_code'])}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    show_flash()
+
+    tabs = st.tabs(["📋 Itinerary", "➕ Add", "👥 Members", "📅 Sync"])
+    with tabs[0]:
+        render_itinerary_tab(trip_id)
+    with tabs[1]:
+        render_add_tab(trip_id)
+    with tabs[2]:
+        render_members_tab(trip_id)
+    with tabs[3]:
+        render_sync_tab(trip_id, trip)
+
+
+# ==========================================================================
+# Router
+# ==========================================================================
+
+if not st.session_state["phone"]:
+    render_identify()
+elif not st.session_state["trip_id"]:
+    render_trip_picker()
+else:
+    render_trip_workspace()
