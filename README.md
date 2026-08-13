@@ -1,27 +1,108 @@
 # 🧳 Trip Planner
 
 A mobile-first, invite-only Streamlit app for planning a trip with a small
-group: build a shared itinerary together, vote on what makes the cut, and
-export it to everyone's calendar. Built as a v1 focused purely on
-**collaborative planning** — no chat, no expense splitting yet (see
-Roadmap).
+group: build a shared itinerary together, discuss it with photos and
+comments, vote on what makes the cut, and export it to everyone's
+calendar. Built as a v1 focused purely on **collaborative planning** —
+no expense splitting yet (see Roadmap).
 
 ## What's new in this revision
 
-1. **Live-ish updates.** The Itinerary and Members tabs now auto-refresh
+1. **Events feel like posts, not calendar rows.** Each card can carry
+   photos and a comment thread, on top of the existing vote counts —
+   see "Photos and comments" below. This was a deliberate shift: the
+   real work of trip planning is proposing things and discussing them,
+   not just listing them.
+2. **Tap the card to edit.** Event cards are the edit button now — no
+   separate ✏️/🗑️ icons cluttering each row. Delete lives inside the
+   edit form instead — see "Editing and deleting events" below.
+3. **Votes always fit in one row**, even on narrow phones, now that
+   Edit/Delete aren't competing for the same row.
+4. **See who voted.** A 👥 button next to the vote counts opens a small
+   popover listing who voted up and who voted down.
+5. **Live-ish updates.** The Itinerary and Members tabs now auto-refresh
    every few seconds and interactions feel instant — see "Keeping
    everyone's view up to date" below.
-2. **Persistent login.** Reloading the page (or reopening a bookmarked
+6. **Persistent login.** Reloading the page (or reopening a bookmarked
    link) no longer asks for your phone number again — see "Staying
    signed in" below.
-3. **Fluid mobile layout.** Fixed a real overflow bug on narrow phones
+7. **Fluid mobile layout.** Fixed a real overflow bug on narrow phones
    (iPhone SE/XR-class widths) caused by a Streamlit flexbox quirk —
    see "Mobile layout" below.
-4. **GitHub-backed data persistence** for Streamlit Community Cloud
+8. **GitHub-backed data persistence** for Streamlit Community Cloud
    deploys, so trip data survives redeploys/restarts — see "Deploying
    with persistent data" below.
-5. **👍 / 👎 voting** on itinerary items, with live counters — see "Data
+9. **👍 / 👎 voting** on itinerary items, with live counters — see "Data
    model".
+
+## Photos and comments
+
+Every event card can now carry a small photo gallery and a comment
+thread — the "Facebook post" feel this was explicitly redesigned
+toward, rather than a plain calendar-entry look:
+
+- **Collapsed by default, but not empty.** The card still shows just
+  title/time/location/votes at a glance — but if there's a photo, its
+  thumbnail shows inline, and if there are comments, the latest one
+  previews as a caption (`💬 3 · Bianca: "Can't wait!"`). You don't have
+  to open anything to see that a post has activity.
+- **📷 and 💬 buttons** open a popover with the full photo gallery (up
+  to `db.MAX_PHOTOS_PER_EVENT` = 6 per event) or the full comment
+  thread. Any active trip member can add a photo or a comment from
+  there.
+- **Permissions**, matching what was asked for: you can always edit or
+  delete your own comment; you cannot edit someone else's, but the
+  **trip owner can delete anyone's** comment or photo (moderation,
+  same as removing a member) — deleting your own photo/comment always
+  works regardless of role.
+- **Photos are resized and re-compressed** before they're stored (see
+  `image_utils.py`) — downscaled to a max of 1280px on the long edge
+  and re-encoded as JPEG (~72% quality), with EXIF orientation applied
+  first so sideways/upside-down phone photos come out right-side-up.
+  This is what keeps the database (and every GitHub backup push)
+  reasonably sized — a raw phone photo can be 5-10MB; a compressed one
+  is usually well under 100KB.
+
+**Worth testing on a real device:** the 📷/💬 popovers are meant to stay
+open while the itinerary's background auto-refresh fires (every
+`AUTO_REFRESH_SECONDS`) — Streamlit's fragment model is designed not to
+reset open popovers or in-progress typing when a fragment reruns itself
+on a timer, and any text you've typed is safe either way since it lives
+in server-side session state, not the popover's open/closed UI state.
+I'm fairly confident this holds, but a live browser is the one thing
+that couldn't be verified in the environment this was built in — if a
+popover ever does snap shut mid-typing on your device, the fix is
+raising `AUTO_REFRESH_SECONDS` or turning off auto-refresh while a
+popover is open (not implemented here, but a small addition if needed).
+
+## Editing and deleting events
+
+Each event in the Itinerary tab is now a single tappable "card" (really
+a full-width button styled to look like one) — tap the title/time/
+location area anywhere and it opens straight into edit mode, no
+separate Edit icon needed. The category emoji and a colored left accent
+bar (matching the category color) still show at a glance without
+opening anything.
+
+Delete moved from its own icon into the edit form: open an event, and
+"🗑️ Delete" sits next to Save/Cancel. Clicking it doesn't delete
+immediately — it shows the same "are you sure?" confirmation as before,
+just inside the edit view instead of inline in the list.
+
+**Implementation note, since this is a slightly unusual technique:**
+Streamlit buttons can't contain arbitrary rich HTML in their label, so
+the "styled card" look (colored left border, left-aligned text) is
+achieved with a small CSS trick in `styles.py`: an invisible marker
+`<span data-cat="...">` is rendered via `st.markdown` immediately
+before the event's `st.button`, and a CSS *sibling* selector
+(`div[data-testid="stMarkdown"]:has(.tp-card-marker) + div[data-testid="stButton"] button`)
+styles the button that immediately follows it. It's a sibling selector
+specifically (not an ancestor `:has()` match) so it can only ever touch
+that one button, not accidentally style unrelated buttons elsewhere on
+the page. If a future Streamlit version renames these internal
+`data-testid` attributes, the worst case is a graceful visual
+degradation to a plain rounded button — not a functional break; the
+click-to-edit behavior itself doesn't depend on this CSS at all.
 
 ## Keeping everyone's view up to date
 
@@ -165,6 +246,17 @@ with a get-sha → put → retry-once-on-409 dance (see the docstring in
 `cloud_sync.py`), which is plenty for a handful of people editing one
 trip, not a design for heavy concurrent write load.
 
+**Photos make this heavier.** The whole `trips.db` file is re-uploaded
+on every backup push — fine for a text-only trip, but photos (even
+compressed, see "Photos and comments" above) add real size. `push_db`
+debounces automatic pushes to at most once every
+`_MIN_PUSH_INTERVAL_SECONDS` (5s), so a burst of edits — like adding
+several photos in a row — triggers one upload, not one per photo. This
+only affects backup timing, never what people see live in the app
+(that's always read straight from the local SQLite file). The "Back up
+now" button always forces an immediate real push regardless of the
+debounce.
+
 ## How access works (invite-only, v1)
 
 There's no password and no SMS one-time-code in this version — the
@@ -228,32 +320,46 @@ extra dependency) and follows RFC 5545.
   `-1` (👎). Each member holds at most one vote per event; casting the
   opposite vote switches it, clicking the same direction again clears
   it (a toggle, handled in `db.set_vote`). Deleting an event cascades
-  and removes its votes.
+  and removes its votes. `db.get_event_voters` resolves votes back to
+  member names for the "who voted" popover — votes aren't anonymous
+  within a trip, by design, for a small-group planning tool.
+- `event_photos` — one row per photo: event, uploader phone/name, the
+  compressed image as base64 text, mime type, timestamp. Capped at
+  `db.MAX_PHOTOS_PER_EVENT` (6) per event. Cascades on event delete.
+- `event_comments` — one row per comment: event, author phone/name,
+  text, created/updated timestamps. Flat, no reply-threading. Cascades
+  on event delete. Editing is author-only; deleting is author-or-owner.
 - `sessions` — token → phone/name, for the "stay signed in across a
   reload" feature above. Not tied to a specific trip.
 
 In v1, any joined member can add, edit, delete, or vote on **any** event
-on the trip (not just their own) — that matches how most small-group
-trip planning actually works (whoever books the hotel adds it, but
-everyone can fix a typo, move an activity, or vote it up/down). Only the
-**owner** can manage the invite list, remove members, or edit the trip's
-name/destination/dates.
+on the trip (not just their own), and can add photos/comments to any
+event — that matches how most small-group trip planning actually works
+(whoever books the hotel adds it, but everyone can fix a typo, move an
+activity, vote it up/down, or drop in a photo). The two exceptions are
+narrower: only the comment's own author can edit its text, and only the
+**trip owner** can manage the invite list, remove members, edit the
+trip's name/destination/dates, or moderate (delete) someone else's
+photo/comment.
 
 ## Project structure
 
 ```
-app.py         Streamlit UI, screens, and page routing
-db.py          SQLite schema + all data access / access-control checks
-cloud_sync.py  Optional GitHub-backed backup/restore of trips.db
-ics_utils.py   Calendar (.ics) file generation, Google Calendar links
-styles.py      Fluid, mobile-first CSS + category colors/icons
+app.py          Streamlit UI, screens, and page routing
+db.py           SQLite schema + all data access / access-control checks
+cloud_sync.py   Optional GitHub-backed backup/restore of trips.db
+image_utils.py  Photo resize/compression before storage
+ics_utils.py    Calendar (.ics) file generation, Google Calendar links
+styles.py       Fluid, mobile-first CSS + category colors/icons
 requirements.txt
 ```
 
 ## Testing performed
 
 Streamlit couldn't be installed in the sandbox this was built in (no
-network egress), so testing was split:
+network egress), so testing was split. Pillow happened to already be
+present, though, so the photo pipeline could be tested for real rather
+than just reviewed:
 
 - `db.py` and `ics_utils.py` are pure stdlib and were exercised with
   scripted tests covering: phone normalization across formats, blocked
@@ -262,30 +368,58 @@ network egress), so testing was split:
   membership lookups, `.ics`/Google Calendar link generation for timed
   and all-day events, and the vote toggle/switch/undo logic including
   cascade-delete of votes when an event is removed.
+- `image_utils.compress_image_to_b64` was tested with real generated
+  images (via Pillow, actually installed in this sandbox): a large JPEG
+  gets downscaled and shrinks meaningfully in byte size; a PNG with an
+  alpha channel correctly flattens to RGB; a small image is *not*
+  upscaled; a photo with EXIF orientation metadata comes out correctly
+  rotated (a very common real bug with phone camera uploads); and
+  non-image bytes raise a clean `UnsupportedImageError` instead of
+  crashing.
+- `db.add_photo` / `get_photos` / `delete_photo` and `db.add_comment` /
+  `get_comments` / `update_comment` / `delete_comment` were tested
+  directly: the photo cap (`MAX_PHOTOS_PER_EVENT`) is enforced; only the
+  uploader or the trip owner can delete a photo; only a comment's own
+  author can edit it; the trip owner can delete anyone's comment but
+  not edit it; non-members are blocked from all of the above; and
+  deleting an event cascades away its photos and comments.
 - `cloud_sync.py` was tested against a mocked GitHub Contents API
   (fake `requests`/`streamlit.secrets`) covering: first-run pull with no
   remote file yet, create-then-pull round-trip byte-for-byte, update
   with the correct `sha`, one retry-then-succeed on a simulated 409
-  conflict, and a safe no-op with secrets unset.
+  conflict, a safe no-op with secrets unset, and the new push debounce
+  (5 rapid automatic pushes collapse into 1 real network call; `force=
+  True` always bypasses it; a push after the debounce window elapses
+  goes through normally).
 - An end-to-end test wired `db.py` to the mocked GitHub API, performed
-  real writes (create trip, add event, cast a vote), **deleted the local
-  database file entirely** to simulate a Streamlit Cloud redeploy, then
-  restored it via `cloud_sync.pull_db` and confirmed the trip/event/vote
-  data came back intact.
+  real writes (create trip, add event, cast a vote, add a photo, post a
+  comment), **deleted the local database file entirely** to simulate a
+  Streamlit Cloud redeploy, then restored it via `cloud_sync.pull_db`
+  and confirmed the trip/event/vote/photo/comment data came back
+  intact.
 - `db.create_session` / `get_session` / `delete_session` were tested
   directly: token issued → resolves back to phone/name; unknown/empty
   token → `None`; deleted token stops resolving; and a scenario where a
   removed member's session token still resolves their *identity* but
   `is_active_member` correctly denies trip access — confirming access
   control is re-checked live and not just trusted from a saved login.
+- `db.get_event_voters` was tested for correct up/down grouping and
+  ordering, that deleting an unrelated event leaves other events' votes
+  untouched, and that deleting the voted-on event itself cascades its
+  votes away — same regression suite re-run clean after the click-to-
+  edit/delete-in-form UI refactor and again after adding photos/comments.
 - `app.py` was syntax-checked (`py_compile`) and reviewed line-by-line
   for Streamlit API correctness, session-state handling across reruns,
-  and an HTML-injection risk in the styled cards (fixed by escaping all
-  user-supplied text before it's interpolated into `unsafe_allow_html`
-  blocks).
+  the file-uploader/comment-box "clear after submit" pattern (a real
+  Streamlit gotcha — widgets don't self-clear on rerun, which without
+  the generation-counter trick used here would silently re-add the same
+  photo on a second click), and an HTML-injection risk in the styled
+  cards (fixed by escaping all user-supplied text before it's
+  interpolated into `unsafe_allow_html` blocks).
 - Please still smoke-test `streamlit run app.py` yourself on a real
   phone before relying on this for a real trip — an actual browser
-  render is the one thing that couldn't be done here.
+  render, especially of the popover-during-auto-refresh behavior noted
+  above, is the one thing that couldn't be done here.
 
 ## Roadmap (out of scope for v1)
 

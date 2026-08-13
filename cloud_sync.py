@@ -19,6 +19,14 @@ For a handful of people planning a trip together this is a reasonable
 trade-off; it is NOT meant to scale to many concurrent heavy writers
 (see the race-condition note on `push_db`).
 
+Note on photos: the whole trips.db is re-uploaded on every push, so
+attaching photos to events (see image_utils.py) makes each push bigger
+and slower than a text-only trip. `push_db` debounces automatic pushes
+(see `_MIN_PUSH_INTERVAL_SECONDS`) so a burst of quick edits — like
+adding several photos in a row — doesn't fire a full re-upload for each
+one; the "Back up now" button in the UI always forces a real push
+regardless.
+
 Setup
 -----
 1. Create a (private is fine) GitHub repo to hold the data file — it
@@ -40,10 +48,13 @@ it just won't survive a redeploy on Streamlit Cloud.
 
 import base64
 import logging
+import time
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 12
+_MIN_PUSH_INTERVAL_SECONDS = 5
+_last_push_monotonic = 0.0
 
 
 def _config():
@@ -119,10 +130,20 @@ def pull_db(local_path) -> bool:
     return True
 
 
-def push_db(local_path, message: str = "Update trip data") -> bool:
+def push_db(local_path, message: str = "Update trip data", force: bool = False) -> bool:
     """
     Upload the current local trips.db to GitHub, creating or updating
-    the file in the repo. Returns True on success.
+    the file in the repo. Returns True on success (including a
+    debounced no-op — see below; there was nothing wrong, it just
+    didn't need a fresh upload yet).
+
+    Debouncing: automatic pushes (force=False, the default — this is
+    what db.py's write functions all use) are skipped if the last
+    successful push was under `_MIN_PUSH_INTERVAL_SECONDS` ago. This
+    only affects the *backup* cadence, never the live app — everyone's
+    view of the trip always reads the current local SQLite file
+    directly, regardless of backup timing. Pass force=True (the UI's
+    "Back up now" button does this) to always push immediately.
 
     Concurrency note: this does a get-sha -> put dance, which is not
     atomic. Two pushes racing within the same second or two could hit
@@ -131,9 +152,15 @@ def push_db(local_path, message: str = "Update trip data") -> bool:
     the *backup* is stale until the next successful write triggers
     another push.
     """
+    global _last_push_monotonic
+
     cfg = _config()
     if not cfg:
         return False
+
+    if not force and (time.monotonic() - _last_push_monotonic) < _MIN_PUSH_INTERVAL_SECONDS:
+        return True
+
     token, repo, branch, path = cfg
 
     try:
@@ -171,6 +198,7 @@ def push_db(local_path, message: str = "Update trip data") -> bool:
             return False
 
         if put_resp.status_code in (200, 201):
+            _last_push_monotonic = time.monotonic()
             return True
         if put_resp.status_code == 409 and attempt == 0:
             continue  # sha changed under us — retry once with a fresh sha

@@ -112,6 +112,28 @@ def init_db():
                 created_at    TEXT NOT NULL,
                 last_seen_at  TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS event_photos (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id      INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                phone         TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                data_b64      TEXT NOT NULL,
+                mime          TEXT NOT NULL DEFAULT 'image/jpeg',
+                created_at    TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_photos_event ON event_photos(event_id);
+
+            CREATE TABLE IF NOT EXISTS event_comments (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id      INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                phone         TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                text          TEXT NOT NULL,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_comments_event ON event_comments(event_id);
             """
         )
 
@@ -335,6 +357,7 @@ def remove_member(trip_id, phone):
 # --------------------------------------------------------------------------
 
 VALID_CATEGORIES = ("flight", "hotel", "food", "activity", "transport", "other")
+MAX_PHOTOS_PER_EVENT = 6
 
 
 def add_event(trip_id, actor_phone, title, category, start_dt, end_dt, all_day,
@@ -478,6 +501,25 @@ def get_vote_summary(trip_id, phone=None):
         return summary
 
 
+def get_event_voters(event_id):
+    """List of {'name', 'phone', 'value'} for everyone who's voted on an
+    event — up first, then down, alphabetical within each. Falls back to
+    showing the phone number if the voter's member record can't be found
+    (shouldn't normally happen; only active members can vote)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT ev.value AS value, ev.phone AS phone,
+                      COALESCE(tm.name, ev.phone) AS name
+               FROM event_votes ev
+               JOIN events e ON e.id = ev.event_id
+               LEFT JOIN trip_members tm ON tm.trip_id = e.trip_id AND tm.phone = ev.phone
+               WHERE ev.event_id = ?
+               ORDER BY ev.value DESC, name COLLATE NOCASE""",
+            (event_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 # --------------------------------------------------------------------------
 # Sessions ("remember me" — lets a page reload restore login without
 # re-entering a phone number; see app.py for how the token round-trips
@@ -521,3 +563,142 @@ def delete_session(token):
     with get_conn() as conn:
         conn.execute("DELETE FROM sessions WHERE token=?", (token,))
     _cloud_push("session ended")
+
+
+# --------------------------------------------------------------------------
+# Photos (a few per event; already resized/compressed by image_utils
+# before they reach here — see that module for why)
+# --------------------------------------------------------------------------
+
+def add_photo(event_id, trip_id, actor_phone, actor_name, data_b64, mime="image/jpeg"):
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to add photos to this trip.", None
+    with get_conn() as conn:
+        ev = conn.execute("SELECT id FROM events WHERE id=? AND trip_id=?", (event_id, trip_id)).fetchone()
+        if not ev:
+            return False, "Event not found.", None
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM event_photos WHERE event_id=?", (event_id,)
+        ).fetchone()["n"]
+        if count >= MAX_PHOTOS_PER_EVENT:
+            return False, f"This event already has the max of {MAX_PHOTOS_PER_EVENT} photos.", None
+        cur = conn.execute(
+            """INSERT INTO event_photos (event_id, phone, name, data_b64, mime, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (event_id, normalize_phone(actor_phone), actor_name.strip(), data_b64, mime, _now()),
+        )
+        new_id = cur.lastrowid
+    _cloud_push("photo added")
+    return True, "Photo added.", new_id
+
+
+def get_photos(event_id):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM event_photos WHERE event_id=? ORDER BY created_at", (event_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_photo(photo_id, event_id, trip_id, actor_phone):
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to modify this trip."
+    actor = normalize_phone(actor_phone)
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT ep.phone AS uploader, t.owner_phone AS owner
+               FROM event_photos ep
+               JOIN events e ON e.id = ep.event_id
+               JOIN trips t ON t.id = e.trip_id
+               WHERE ep.id = ? AND ep.event_id = ? AND e.trip_id = ?""",
+            (photo_id, event_id, trip_id),
+        ).fetchone()
+        if not row:
+            return False, "Photo not found."
+        if actor != row["uploader"] and actor != row["owner"]:
+            return False, "Only whoever added this photo (or the trip owner) can remove it."
+        conn.execute("DELETE FROM event_photos WHERE id=?", (photo_id,))
+    _cloud_push("photo removed")
+    return True, "Photo removed."
+
+
+# --------------------------------------------------------------------------
+# Comments (flat, no threading — matches the scope of everything else here)
+# --------------------------------------------------------------------------
+
+def add_comment(event_id, trip_id, actor_phone, actor_name, text):
+    text = (text or "").strip()
+    if not text:
+        return False, "Comment can't be empty.", None
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to comment on this trip.", None
+    with get_conn() as conn:
+        ev = conn.execute("SELECT id FROM events WHERE id=? AND trip_id=?", (event_id, trip_id)).fetchone()
+        if not ev:
+            return False, "Event not found.", None
+        cur = conn.execute(
+            """INSERT INTO event_comments (event_id, phone, name, text, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (event_id, normalize_phone(actor_phone), actor_name.strip(), text, _now()),
+        )
+        new_id = cur.lastrowid
+    _cloud_push("comment added")
+    return True, "Comment posted.", new_id
+
+
+def get_comments(event_id):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM event_comments WHERE event_id=? ORDER BY created_at", (event_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_comment(comment_id, event_id, trip_id, actor_phone, text):
+    """Editing is restricted to the comment's own author — even the trip
+    owner can't rewrite someone else's words (deleting is a different
+    story; see delete_comment)."""
+    text = (text or "").strip()
+    if not text:
+        return False, "Comment can't be empty."
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to modify this trip."
+    actor = normalize_phone(actor_phone)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT phone FROM event_comments WHERE id=? AND event_id=?", (comment_id, event_id)
+        ).fetchone()
+        if not row:
+            return False, "Comment not found."
+        if row["phone"] != actor:
+            return False, "You can only edit your own comment."
+        conn.execute(
+            "UPDATE event_comments SET text=?, updated_at=? WHERE id=?",
+            (text, _now(), comment_id),
+        )
+    _cloud_push("comment edited")
+    return True, "Comment updated."
+
+
+def delete_comment(comment_id, event_id, trip_id, actor_phone):
+    """Deleting your own comment is always allowed; the trip owner can
+    also remove anyone's (moderation), matching how photo removal works."""
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to modify this trip."
+    actor = normalize_phone(actor_phone)
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT ec.phone AS author, t.owner_phone AS owner
+               FROM event_comments ec
+               JOIN events e ON e.id = ec.event_id
+               JOIN trips t ON t.id = e.trip_id
+               WHERE ec.id = ? AND ec.event_id = ? AND e.trip_id = ?""",
+            (comment_id, event_id, trip_id),
+        ).fetchone()
+        if not row:
+            return False, "Comment not found."
+        if actor != row["author"] and actor != row["owner"]:
+            return False, "You can only delete your own comment."
+        conn.execute("DELETE FROM event_comments WHERE id=?", (comment_id,))
+    _cloud_push("comment removed")
+    return True, "Comment removed."

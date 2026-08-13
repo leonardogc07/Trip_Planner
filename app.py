@@ -14,12 +14,14 @@ v1 scope (see README.md for full notes / roadmap):
 
 import datetime
 import html
+import base64
 
 import streamlit as st
 
 import db
 import ics_utils
 import cloud_sync
+import image_utils
 from styles import CATEGORY_META, inject as inject_css
 
 st.set_page_config(
@@ -369,18 +371,28 @@ def render_event_form(trip_id, existing=None):
         location = st.text_input("Location (optional)", value=default_location, placeholder="e.g. JFK Airport")
         notes = st.text_area("Notes (optional)", value=default_notes, placeholder="Confirmation #, notes for the group…")
 
-        cols = st.columns(2) if is_edit else [None]
+        cols = st.columns(3) if is_edit else [None]
         if is_edit:
             with cols[0]:
-                save = st.form_submit_button("Save changes", type="primary", use_container_width=True)
+                save = st.form_submit_button("💾 Save", type="primary", use_container_width=True)
             with cols[1]:
                 cancel = st.form_submit_button("Cancel", use_container_width=True)
+            with cols[2]:
+                delete_clicked = st.form_submit_button("🗑️ Delete", use_container_width=True)
         else:
             save = st.form_submit_button("Add to itinerary", type="primary", use_container_width=True)
             cancel = False
+            delete_clicked = False
 
     if cancel:
         st.session_state["edit_event_id"] = None
+        st.session_state["confirm_delete_id"] = None
+        st.rerun()
+
+    if delete_clicked:
+        # Don't delete on this click — flag it for the confirm step the
+        # caller (render_itinerary_tab) renders right below the form.
+        st.session_state["confirm_delete_id"] = existing["id"]
         st.rerun()
 
     if save:
@@ -411,6 +423,7 @@ def render_event_form(trip_id, existing=None):
             )
             if ok:
                 st.session_state["edit_event_id"] = None
+                st.session_state["confirm_delete_id"] = None
                 st.toast(msg, icon="✅")
             else:
                 st.error(msg)
@@ -438,15 +451,34 @@ def render_itinerary_tab(trip_id):
     """
     events = db.get_events(trip_id)
     votes = db.get_vote_summary(trip_id, st.session_state["phone"])
+    my_phone = db.normalize_phone(st.session_state["phone"])
+    is_owner = db.get_member(trip_id, st.session_state["phone"])["role"] == "owner"
 
     if st.session_state["edit_event_id"]:
         existing = db.get_event(st.session_state["edit_event_id"], trip_id)
         if existing:
             st.markdown("##### ✏️ Edit event")
             render_event_form(trip_id, existing=existing)
+
+            if st.session_state["confirm_delete_id"] == existing["id"]:
+                st.warning(f"Delete **{existing['title']}**? This can't be undone.")
+                cc1, cc2 = st.columns(2)
+                with cc1:
+                    if st.button("Yes, delete", key="confirm_del_edit", type="primary", use_container_width=True):
+                        ok, msg = db.delete_event(existing["id"], trip_id, st.session_state["phone"])
+                        st.session_state["edit_event_id"] = None
+                        st.session_state["confirm_delete_id"] = None
+                        st.toast(msg, icon="✅" if ok else "⚠️")
+                        st.rerun()
+                with cc2:
+                    if st.button("Cancel", key="cancel_del_edit", use_container_width=True):
+                        st.session_state["confirm_delete_id"] = None
+                        st.rerun()
+
             st.divider()
         else:
             st.session_state["edit_event_id"] = None
+            st.session_state["confirm_delete_id"] = None
 
     top_row = st.columns([3, 1])
     with top_row[0]:
@@ -490,67 +522,184 @@ def render_itinerary_tab(trip_id):
                 when = fmt_time(e["start_dt"])
                 if e.get("end_dt"):
                     when += f" – {fmt_time(e['end_dt'])}"
-
-            loc = f" · 📍 {esc(e['location'])}" if e.get("location") else ""
-            notes_html = f'<div class="tp-notes">{esc(e["notes"])}</div>' if e.get("notes") else ""
-
-            st.markdown(
-                f"""
-                <div class="tp-event" style="--tp-cat-color:{meta['color']}">
-                    <div class="tp-emoji">{meta['icon']}</div>
-                    <div class="tp-body">
-                        <div class="tp-title">{esc(e['title'])}</div>
-                        <div class="tp-meta">{when}{loc}</div>
-                        {notes_html}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            if e.get("location"):
+                when += f" · 📍 {e['location']}"
 
             v = votes.get(e["id"], {"up": 0, "down": 0, "my_vote": 0})
-            action_cols = st.columns([1, 1, 1, 1])
-            with action_cols[0]:
-                up_type = "primary" if v["my_vote"] == 1 else "secondary"
-                if st.button(f"👍 {v['up']}", key=f"up_{e['id']}", type=up_type, use_container_width=True):
-                    next_val = 0 if v["my_vote"] == 1 else 1
-                    ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
-                    if not ok:
-                        st.toast(msg, icon="⚠️")
-                    st.rerun()
-            with action_cols[1]:
-                down_type = "primary" if v["my_vote"] == -1 else "secondary"
-                if st.button(f"👎 {v['down']}", key=f"down_{e['id']}", type=down_type, use_container_width=True):
-                    next_val = 0 if v["my_vote"] == -1 else -1
-                    ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
-                    if not ok:
-                        st.toast(msg, icon="⚠️")
-                    st.rerun()
-            with action_cols[2]:
-                if st.button("✏️", key=f"edit_{e['id']}", use_container_width=True, help="Edit"):
+
+            with st.container():
+                # Invisible marker so CSS can color-code and left-align just
+                # this button (see the .tp-card-marker rules in styles.py) —
+                # the button itself IS the card now, so tapping anywhere on
+                # its title/time/location opens edit mode.
+                st.markdown(
+                    f'<span class="tp-card-marker" data-cat="{e["category"]}"></span>',
+                    unsafe_allow_html=True,
+                )
+                if st.button(f"{meta['icon']}  {e['title']}", key=f"card_{e['id']}", use_container_width=True):
                     st.session_state["edit_event_id"] = e["id"]
                     st.session_state["confirm_delete_id"] = None
                     st.rerun()
-            with action_cols[3]:
-                if st.button("🗑️", key=f"del_{e['id']}", use_container_width=True, help="Delete"):
-                    st.session_state["confirm_delete_id"] = e["id"]
-                    st.rerun()
+                st.caption(when)
+                if e.get("notes"):
+                    notes_preview = e["notes"] if len(e["notes"]) <= 140 else e["notes"][:140] + "…"
+                    st.caption(f"📝 {notes_preview}")
 
-            if st.session_state["confirm_delete_id"] == e["id"]:
-                st.warning(f"Delete **{e['title']}**? This can't be undone.")
-                cc = st.columns(2)
-                with cc[0]:
-                    if st.button("Yes, delete", key=f"confirm_del_{e['id']}", type="primary", use_container_width=True):
-                        ok, msg = db.delete_event(e["id"], trip_id, st.session_state["phone"])
-                        st.session_state["confirm_delete_id"] = None
-                        st.toast(msg, icon="✅" if ok else "⚠️")
+                vote_cols = st.columns(2)
+                with vote_cols[0]:
+                    up_type = "primary" if v["my_vote"] == 1 else "secondary"
+                    if st.button(f"👍 {v['up']}", key=f"up_{e['id']}", type=up_type, use_container_width=True):
+                        next_val = 0 if v["my_vote"] == 1 else 1
+                        ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
+                        if not ok:
+                            st.toast(msg, icon="⚠️")
                         st.rerun()
-                with cc[1]:
-                    if st.button("Cancel", key=f"cancel_del_{e['id']}", use_container_width=True):
-                        st.session_state["confirm_delete_id"] = None
+                with vote_cols[1]:
+                    down_type = "primary" if v["my_vote"] == -1 else "secondary"
+                    if st.button(f"👎 {v['down']}", key=f"down_{e['id']}", type=down_type, use_container_width=True):
+                        next_val = 0 if v["my_vote"] == -1 else -1
+                        ok, msg = db.set_vote(e["id"], trip_id, st.session_state["phone"], next_val)
+                        if not ok:
+                            st.toast(msg, icon="⚠️")
                         st.rerun()
+
+                photos = db.get_photos(e["id"])
+                comments = db.get_comments(e["id"])
+
+                if photos:
+                    st.image(base64.b64decode(photos[0]["data_b64"]), width=180)
+                    if len(photos) > 1:
+                        st.caption(f"+{len(photos) - 1} more photo(s) — tap 📷 below")
+
+                if comments:
+                    last = comments[-1]
+                    preview = last["text"] if len(last["text"]) <= 60 else last["text"][:60] + "…"
+                    st.caption(f"💬 {len(comments)} · {last['name']}: “{preview}”")
+
+                meta_cols = st.columns(3)
+                with meta_cols[0]:
+                    with st.popover("👥", use_container_width=True, help="Who voted"):
+                        voters = db.get_event_voters(e["id"])
+                        ups = [x["name"] for x in voters if x["value"] == 1]
+                        downs = [x["name"] for x in voters if x["value"] == -1]
+                        if not ups and not downs:
+                            st.caption("No votes yet.")
+                        if ups:
+                            st.markdown("**👍 Up**")
+                            for n in ups:
+                                st.write(n)
+                        if downs:
+                            st.markdown("**👎 Down**")
+                            for n in downs:
+                                st.write(n)
+
+                with meta_cols[1]:
+                    photo_label = f"📷 {len(photos)}" if photos else "📷"
+                    with st.popover(photo_label, use_container_width=True, help="Photos"):
+                        render_photos_popover(e["id"], trip_id, photos, my_phone, is_owner)
+
+                with meta_cols[2]:
+                    comment_label = f"💬 {len(comments)}" if comments else "💬"
+                    with st.popover(comment_label, use_container_width=True, help="Comments"):
+                        render_comments_popover(e["id"], trip_id, comments, my_phone, is_owner)
 
             st.write("")
+
+
+def render_photos_popover(event_id, trip_id, photos, my_phone, is_owner):
+    if not photos:
+        st.caption("No photos yet.")
+    else:
+        pcols = st.columns(3)
+        for i, p in enumerate(photos):
+            with pcols[i % 3]:
+                st.image(base64.b64decode(p["data_b64"]), use_container_width=True)
+                can_delete = p["phone"] == my_phone or is_owner
+                if can_delete and st.button("🗑️", key=f"delphoto_{p['id']}", use_container_width=True):
+                    ok, msg = db.delete_photo(p["id"], event_id, trip_id, st.session_state["phone"])
+                    st.toast(msg, icon="✅" if ok else "⚠️")
+                    st.rerun()
+
+    st.divider()
+    if len(photos) >= db.MAX_PHOTOS_PER_EVENT:
+        st.caption(f"Max {db.MAX_PHOTOS_PER_EVENT} photos reached for this event.")
+        return
+
+    # The generation counter is how we "clear" the uploader after a
+    # successful add — st.file_uploader doesn't empty itself on rerun,
+    # so without this the same photo would sit there ready to be
+    # re-submitted (or worse, silently re-added) on the next click.
+    gen_key = f"photo_gen_{event_id}"
+    gen = st.session_state.get(gen_key, 0)
+    uploaded = st.file_uploader(
+        "Add a photo", type=["jpg", "jpeg", "png", "webp"],
+        key=f"upload_{event_id}_{gen}", label_visibility="collapsed",
+    )
+    if uploaded is not None:
+        if st.button("Add this photo", key=f"addphoto_{event_id}", type="primary", use_container_width=True):
+            try:
+                b64, mime = image_utils.compress_image_to_b64(uploaded.getvalue())
+            except image_utils.UnsupportedImageError as exc:
+                st.error(str(exc))
+            else:
+                ok, msg, _ = db.add_photo(event_id, trip_id, st.session_state["phone"], st.session_state["name"], b64, mime)
+                st.toast(msg, icon="✅" if ok else "⚠️")
+                if ok:
+                    st.session_state[gen_key] = gen + 1
+                    st.rerun()
+
+
+def render_comments_popover(event_id, trip_id, comments, my_phone, is_owner):
+    if not comments:
+        st.caption("No comments yet — be the first!")
+    for c in comments:
+        is_mine = c["phone"] == my_phone
+        editing_key = f"editing_comment_{c['id']}"
+        st.markdown(f"**{c['name']}**")
+
+        if st.session_state.get(editing_key):
+            new_text = st.text_area(
+                "Edit comment", value=c["text"], key=f"edittext_{c['id']}", label_visibility="collapsed"
+            )
+            ec1, ec2 = st.columns(2)
+            with ec1:
+                if st.button("Save", key=f"savecomment_{c['id']}", type="primary", use_container_width=True):
+                    ok, msg = db.update_comment(c["id"], event_id, trip_id, st.session_state["phone"], new_text)
+                    if ok:
+                        st.session_state[editing_key] = False
+                    st.toast(msg, icon="✅" if ok else "⚠️")
+                    st.rerun()
+            with ec2:
+                if st.button("Cancel", key=f"cancelcomment_{c['id']}", use_container_width=True):
+                    st.session_state[editing_key] = False
+                    st.rerun()
+        else:
+            st.write(c["text"])
+            if is_mine or is_owner:
+                cc1, cc2 = st.columns(2)
+                with cc1:
+                    if is_mine and st.button("Edit", key=f"editbtn_{c['id']}", use_container_width=True):
+                        st.session_state[editing_key] = True
+                        st.rerun()
+                with cc2:
+                    if st.button("Delete", key=f"delcomment_{c['id']}", use_container_width=True):
+                        ok, msg = db.delete_comment(c["id"], event_id, trip_id, st.session_state["phone"])
+                        st.toast(msg, icon="✅" if ok else "⚠️")
+                        st.rerun()
+        st.divider()
+
+    gen_key = f"comment_gen_{event_id}"
+    gen = st.session_state.get(gen_key, 0)
+    new_comment = st.text_area(
+        "Add a comment", key=f"newcomment_{event_id}_{gen}",
+        label_visibility="collapsed", placeholder="Write a comment…",
+    )
+    if st.button("Post comment", key=f"postcomment_{event_id}", type="primary", use_container_width=True):
+        ok, msg, _ = db.add_comment(event_id, trip_id, st.session_state["phone"], st.session_state["name"], new_comment)
+        st.toast(msg, icon="✅" if ok else "⚠️")
+        if ok:
+            st.session_state[gen_key] = gen + 1
+            st.rerun()
 
 
 def render_add_tab(trip_id):
@@ -704,7 +853,7 @@ def render_cloud_backup_section():
         else:
             st.info("☁️ Connected to GitHub backup.")
         if st.button("Back up now", use_container_width=True):
-            ok = cloud_sync.push_db(db.DB_PATH, message="Manual backup")
+            ok = cloud_sync.push_db(db.DB_PATH, message="Manual backup", force=True)
             cloud_sync.last_backup_ok_flag(ok)
             flash("success" if ok else "error", "Backup saved to GitHub." if ok else "Backup failed — see logs.")
             st.rerun()

@@ -92,6 +92,11 @@ header[data-testid="stHeader"] { background: transparent; }
     font-size: 0.85rem; word-break: break-all;
 }
 
+/* Photos on event cards/popovers — rounded to match the rest of the UI */
+div[data-testid="stImage"] img {
+    border-radius: 10px;
+}
+
 /* Generic card */
 .tp-card {
     background: #FFFFFF;
@@ -103,33 +108,28 @@ header[data-testid="stHeader"] { background: transparent; }
     overflow-wrap: break-word;
 }
 
-/* Event card with a colored left accent bar per category */
-.tp-event {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    background: #FFFFFF;
-    border-radius: 14px;
-    padding: 12px 14px;
-    margin-bottom: 6px;
-    box-shadow: 0 2px 8px rgba(20,20,43,0.06);
-    border-left: 5px solid var(--tp-cat-color, #95A5A6);
-    overflow-wrap: break-word;
-}
-.tp-event .tp-emoji { font-size: 1.3rem; line-height: 1.3; flex-shrink: 0; }
-.tp-event .tp-body { flex: 1; min-width: 0; }
-.tp-event .tp-title { font-weight: 600; font-size: 0.96rem; color: #14142B; }
-.tp-event .tp-meta { font-size: 0.8rem; color: #6B6B80; margin-top: 2px; }
-.tp-event .tp-notes { font-size: 0.8rem; color: #4A4A5A; margin-top: 4px; }
+/* --- Clickable event "cards" ---
+   These are just st.button now (not a raw HTML card) so tapping one
+   reliably opens edit mode on every browser/device — no fragile
+   click-overlay hacks. The invisible .tp-card-marker span rendered
+   right before each button, in the same st.container(), is how we
+   still get a colored left accent bar per category and left-aligned
+   text — without needing raw HTML inside the button label itself
+   (which Streamlit doesn't support).
 
-/* Vote row directly under an event card */
-.tp-vote-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 2px 0 10px 2px;
-    font-size: 0.78rem;
-    color: #6B6B80;
+   Deliberately a *sibling* selector (stMarkdown-with-marker + the
+   very next stButton), not an ancestor :has() match — an ancestor
+   match would also match every vertical block further up the tree
+   (the whole tab panel, etc.), which could style buttons far outside
+   this one event's card. The sibling form only ever touches exactly
+   the one button immediately following this one marker. */
+.tp-card-marker { display: none; }
+
+div[data-testid="stMarkdown"]:has(.tp-card-marker) + div[data-testid="stButton"] button {
+    text-align: left;
+    justify-content: flex-start;
+    box-shadow: 0 2px 8px rgba(20,20,43,0.06);
+    border-left: 5px solid #95A5A6; /* fallback; overridden per category below */
 }
 
 .tp-day-heading {
@@ -199,10 +199,19 @@ button[data-baseweb="tab"] {
 /* Extra headroom reduction on very narrow phones (iPhone SE and similar) */
 @media (max-width: 380px) {
     .block-container { padding-left: 0.5rem; padding-right: 0.5rem; }
-    .tp-event { padding: 10px 11px; gap: 8px; }
 }
 </style>
 """
+
+# Per-category left-border color on the clickable event card-button —
+# generated from CATEGORY_META so the two stay in sync automatically.
+_CATEGORY_BORDER_CSS = "<style>\n" + "\n".join(
+    f'div[data-testid="stMarkdown"]:has(.tp-card-marker[data-cat="{cat}"]) '
+    f'+ div[data-testid="stButton"] button {{ border-left: 5px solid {meta["color"]}; }}'
+    for cat, meta in CATEGORY_META.items()
+) + "\n</style>\n"
+
+CSS = CSS + _CATEGORY_BORDER_CSS
 
 
 def inject(st):
