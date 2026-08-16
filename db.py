@@ -134,6 +134,21 @@ def init_db():
                 updated_at    TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_comments_event ON event_comments(event_id);
+
+            CREATE TABLE IF NOT EXISTS event_links (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id      INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                phone         TEXT NOT NULL,
+                name          TEXT NOT NULL,
+                url           TEXT NOT NULL,
+                title         TEXT,
+                description   TEXT,
+                domain        TEXT,
+                image_b64     TEXT,
+                image_mime    TEXT,
+                created_at    TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_links_event ON event_links(event_id);
             """
         )
 
@@ -358,6 +373,7 @@ def remove_member(trip_id, phone):
 
 VALID_CATEGORIES = ("flight", "hotel", "food", "activity", "transport", "other")
 MAX_PHOTOS_PER_EVENT = 6
+MAX_LINKS_PER_EVENT = 5
 
 
 def add_event(trip_id, actor_phone, title, category, start_dt, end_dt, all_day,
@@ -702,3 +718,67 @@ def delete_comment(comment_id, event_id, trip_id, actor_phone):
         conn.execute("DELETE FROM event_comments WHERE id=?", (comment_id,))
     _cloud_push("comment removed")
     return True, "Comment removed."
+
+
+# --------------------------------------------------------------------------
+# Links (URL + Open Graph preview — the actual fetching/parsing lives in
+# link_preview.py, kept separate so db.py stays network-free; this layer
+# only stores whatever the caller already resolved)
+# --------------------------------------------------------------------------
+
+def add_link(event_id, trip_id, actor_phone, actor_name, url, title=None,
+             description=None, domain=None, image_b64=None, image_mime=None):
+    url = (url or "").strip()
+    if not url:
+        return False, "Link can't be empty.", None
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to add links to this trip.", None
+    with get_conn() as conn:
+        ev = conn.execute("SELECT id FROM events WHERE id=? AND trip_id=?", (event_id, trip_id)).fetchone()
+        if not ev:
+            return False, "Event not found.", None
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM event_links WHERE event_id=?", (event_id,)
+        ).fetchone()["n"]
+        if count >= MAX_LINKS_PER_EVENT:
+            return False, f"This event already has the max of {MAX_LINKS_PER_EVENT} links.", None
+        cur = conn.execute(
+            """INSERT INTO event_links (event_id, phone, name, url, title, description,
+                                         domain, image_b64, image_mime, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (event_id, normalize_phone(actor_phone), actor_name.strip(), url,
+             title, description, domain, image_b64, image_mime, _now()),
+        )
+        new_id = cur.lastrowid
+    _cloud_push("link added")
+    return True, "Link added.", new_id
+
+
+def get_links(event_id):
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM event_links WHERE event_id=? ORDER BY created_at", (event_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_link(link_id, event_id, trip_id, actor_phone):
+    if not is_active_member(trip_id, actor_phone):
+        return False, "You don't have access to modify this trip."
+    actor = normalize_phone(actor_phone)
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT el.phone AS adder, t.owner_phone AS owner
+               FROM event_links el
+               JOIN events e ON e.id = el.event_id
+               JOIN trips t ON t.id = e.trip_id
+               WHERE el.id = ? AND el.event_id = ? AND e.trip_id = ?""",
+            (link_id, event_id, trip_id),
+        ).fetchone()
+        if not row:
+            return False, "Link not found."
+        if actor != row["adder"] and actor != row["owner"]:
+            return False, "Only whoever added this link (or the trip owner) can remove it."
+        conn.execute("DELETE FROM event_links WHERE id=?", (link_id,))
+    _cloud_push("link removed")
+    return True, "Link removed."

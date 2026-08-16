@@ -8,32 +8,219 @@ no expense splitting yet (see Roadmap).
 
 ## What's new in this revision
 
-1. **Events feel like posts, not calendar rows.** Each card can carry
-   photos and a comment thread, on top of the existing vote counts —
-   see "Photos and comments" below. This was a deliberate shift: the
-   real work of trip planning is proposing things and discussing them,
-   not just listing them.
-2. **Tap the card to edit.** Event cards are the edit button now — no
-   separate ✏️/🗑️ icons cluttering each row. Delete lives inside the
-   edit form instead — see "Editing and deleting events" below.
-3. **Votes always fit in one row**, even on narrow phones, now that
-   Edit/Delete aren't competing for the same row.
-4. **See who voted.** A 👥 button next to the vote counts opens a small
-   popover listing who voted up and who voted down.
-5. **Live-ish updates.** The Itinerary and Members tabs now auto-refresh
-   every few seconds and interactions feel instant — see "Keeping
-   everyone's view up to date" below.
-6. **Persistent login.** Reloading the page (or reopening a bookmarked
-   link) no longer asks for your phone number again — see "Staying
-   signed in" below.
-7. **Fluid mobile layout.** Fixed a real overflow bug on narrow phones
-   (iPhone SE/XR-class widths) caused by a Streamlit flexbox quirk —
-   see "Mobile layout" below.
-8. **GitHub-backed data persistence** for Streamlit Community Cloud
-   deploys, so trip data survives redeploys/restarts — see "Deploying
-   with persistent data" below.
-9. **👍 / 👎 voting** on itinerary items, with live counters — see "Data
-   model".
+1. **Links, with real preview cards.** Paste a URL onto an event and
+   it's fetched server-side for its title/description/image (Open
+   Graph data) and rendered as a clickable preview card that opens in a
+   new tab — not just dropped into the notes field as plain text. See
+   "Links" below for why a dedicated attachment type beat reusing
+   notes, and the SSRF protections that come with fetching a
+   user-supplied URL from the server.
+
+<details>
+<summary>Earlier revisions (photo uploads, visual redesign, photos/comments, voting, live updates, persistent login, mobile layout, GitHub backup) — click to expand</summary>
+
+- **Upload any photo, any size — no manual resizing.** Streamlit's own
+  upload cap is now a generous 40MB (`.streamlit/config.toml`), and
+  `image_utils.py` automatically downscales and compresses whatever
+  comes in, including full-resolution phone photos. iPhone HEIC photos
+  work directly too, if `pillow-heif` is installed — see "Photo
+  uploads" below.
+- **A real visual redesign**, pushing native Streamlit + custom CSS as
+  far as it reasonably goes: event cards are proper "post" cards
+  (avatar, name, relative timestamp, category badge, then a light
+  "action bar" for votes/comments/photos/links) instead of a single
+  button with rows of bordered pills underneath — see "Visual design"
+  below, including *why* this approach and not a custom component or a
+  full rebuild.
+- **Events feel like posts, not calendar rows.** Each card can carry
+  photos and a comment thread, on top of vote counts — see "Photos and
+  comments" below.
+- **Tap the card to edit**, no separate ✏️/🗑️ icons — delete lives
+  inside the edit form — see "Editing and deleting events" below.
+- **Votes always fit in one row**, even on narrow phones.
+- **See who voted** via a 👥 popover.
+- **Live-ish updates** — Itinerary/Members auto-refresh every few
+  seconds and interactions feel instant — see "Keeping everyone's view
+  up to date" below.
+- **Persistent login** — reloading no longer asks for your phone number
+  again — see "Staying signed in" below.
+- **Fluid mobile layout** — fixed a real overflow bug on narrow phones
+  — see "Mobile layout" below.
+- **GitHub-backed data persistence** for Streamlit Community Cloud —
+  see "Deploying with persistent data" below.
+- **👍 / 👎 voting** with live counters — see "Data model".
+
+</details>
+
+## Links
+
+Pasting a link onto an event gets you a real preview card — image,
+title, domain — that opens in a new tab, not just a raw URL sitting in
+a text field.
+
+**Why a dedicated attachment type instead of putting it in notes:**
+notes is (deliberately) plain text rendered through `st.caption` —
+embedding a rich preview card inside it would mean either regex-parsing
+URLs out of free-form text (fragile: what if there's commentary *and* a
+link in the same note?) or turning notes into raw HTML, which reopens
+all the injection-escaping care that went into keeping it as plain text
+in the first place. A dedicated `event_links` table — mirroring how
+photos and comments already work — keeps notes as freeform text, lets
+an event carry more than one link, and gives each one its own clean
+card. Same permission model as photos/comments: anyone can add a link,
+whoever added it (or the trip owner) can remove it.
+
+**Fetching a URL server-side is a real security surface, so it's
+treated like one.** Getting a title/description/image means the app
+has to fetch whatever page the person pastes — which is a classic SSRF
+(server-side request forgery) vector if done carelessly: someone could
+paste an internal-looking address to probe whatever network the app
+happens to be deployed on. `link_preview.py` defends against this
+specifically:
+
+- Only `http`/`https` URLs are ever fetched — `javascript:`, `file://`,
+  `data:`, `ftp://`, etc. are rejected up front, checked *before* any
+  URL normalization happens (an earlier draft of this only caught those
+  by accident, because a scheme like `javascript:` would fail to
+  resolve as a hostname later — that's relying on luck, not validation,
+  and was fixed before shipping).
+- Before every request — including each individual redirect hop, not
+  just the first URL — the hostname is resolved and every IP it
+  resolves to is checked against private/loopback/link-local/reserved/
+  multicast ranges (this is what stops the notorious cloud metadata
+  address `169.254.169.254`, among others). Redirects are followed
+  manually, capped at 4 hops, specifically so each hop gets this same
+  check — `requests`' automatic redirect-following would skip it
+  entirely.
+- Response size is capped while streaming, for both the page and any
+  preview image, and a short timeout keeps one slow site from stalling
+  the app for everyone else using it.
+- A fetched OG image is run through the exact same `image_utils`
+  compression as an uploaded photo — same size discipline, same
+  storage format.
+- Bad *input* (empty string, a disallowed scheme, a host that resolves
+  somewhere private) raises a clear error meant for the person adding
+  the link. Anything that goes wrong on the *network* side (timeout,
+  404, a page with no Open Graph tags, not HTML at all) degrades
+  gracefully to a plain clickable link instead of failing outright — a
+  bare link is still useful even without a fancy preview.
+- The preview card's own HTML is built from data that isn't fully
+  trusted even after all of the above — a page's `og:title` is *that
+  site's* content, not something the trip member typed — so it's
+  escaped exactly as carefully as any user-typed text before being
+  placed into the page, including inside the `href` attribute itself
+  (tested specifically against a URL crafted to try to break out of
+  that attribute with a stray quote character).
+
+**Honest limitation:** this sandbox has no live network access, so
+`link_preview.py`'s core logic (URL validation, the SSRF host-safety
+checks, the Open Graph HTML parser, redirect handling, and the
+escaping in the preview card itself) was tested thoroughly — including
+against real adversarial inputs — using literal IP addresses and a
+mocked `requests`/DNS layer rather than actual internet fetches. See
+"Testing performed" below for specifics. Real-world sites' HTML in the
+wild is messier than any fixture; worth a real test against a few
+actual URLs before trusting this fully.
+
+## Visual design: why Streamlit + CSS, not a custom component
+
+The itinerary was pushed to look like a real social feed (avatars,
+relative timestamps, category badges, a proper action bar) entirely
+using native Streamlit widgets and layout primitives plus custom CSS —
+deliberately, not a full custom Streamlit Component (a small embedded
+React/JS app) or a rebuild on something like React/Next.js with its own
+API backend.
+
+That's a real trade-off, made explicitly rather than by default:
+
+- A custom component or a full frontend rebuild has a **higher visual
+  ceiling** — truly native-feeling gestures, animations, and layout
+  freedom that CSS-on-top-of-Streamlit-widgets can't fully reach.
+- But building either of those *correctly* needs a JS build toolchain
+  (npm packages for React/TypeScript/a bundler) and, critically, a real
+  browser to actually verify the result — neither of which was
+  available in the environment this was built in (no network access
+  for `npm install`, no way to launch a live browser). Shipping
+  untested JavaScript for something this interactive would trade a
+  known, verifiable UI for an unverifiable one.
+- The approach actually used — real Streamlit layout primitives
+  (`st.container(border=True)`, `st.columns`, `st.popover`) styled with
+  CSS — is something every line of which could be reasoned about,
+  tested via the existing backend suite, and reviewed with confidence
+  in how Streamlit's documented features behave. See "Card structure"
+  below for a specific example of choosing a documented feature over a
+  DOM-structure-dependent hack for exactly this reason.
+
+**If this app outgrows what CSS-on-Streamlit can do** — truly native
+gestures, complex animation, drag-and-drop reordering — the next step
+up is a custom Streamlit Component (still deployable via Streamlit
+Cloud, moderate lift) before a full separate frontend (large lift, a
+genuinely different product and deployment story). Worth revisiting if
+the "not quite native" feeling becomes a real blocker rather than a
+polish gap.
+
+## Card structure
+
+Event cards use `st.container(border=True)` — an official, documented
+Streamlit layout feature — instead of the earlier approach of an
+invisible marker span plus a CSS *sibling* selector to fake a colored,
+left-aligned "card" out of a bare button. The new CSS targets
+`div[data-testid="stVerticalBlockBorderWrapper"]`, the testid Streamlit
+itself uses for the `border=True` feature, which is materially more
+future-proof than keying off the incidental shape of `st.markdown`'s
+generated HTML (which isn't part of Streamlit's public API and could
+change). Concretely:
+
+- The event **title button** is styled left-aligned/bold via a CSS rule
+  that only matches a button that's a *direct child* of a bordered
+  card's vertical block — every other button in a card (votes,
+  photo/comment/voter popovers) is nested one level deeper inside
+  `st.columns`, so this can't accidentally style them.
+- **Category color** moved from a border-hack to a proper badge pill
+  (icon + label, tinted with the category's color) in the card header
+  — more legible, and no CSS trick required at all.
+- **Secondary buttons app-wide** (not just on cards) got a lighter,
+  borderless "ghost button" treatment — closer to how Facebook/X render
+  Like/Comment/Share — while primary actions (an active vote, Save,
+  Post, Add) keep the filled gradient look, so the thing you *did* is
+  still the visually loud one.
+- **Avatars** are small CSS-drawn colored circles with the person's
+  initial (`avatar_html` in `app.py`), color picked deterministically
+  from their name (a stable character-sum, not Python's `hash()`, which
+  is randomized per-process and would give someone a different color
+  every server restart) — not real photos, since there's no
+  authentication step that would give us one.
+- **Relative timestamps** ("2h ago", "Yesterday", "Aug 12") on events
+  and comments, computed from the existing `created_at` timestamps —
+  no schema change needed for this part.
+
+## Photo uploads
+
+People can upload a photo of any size or resolution — there's
+deliberately no client-side "please resize your photo first" step,
+since that would just make the app harder to use. Two things make this
+work end to end:
+
+- **`.streamlit/config.toml`** raises Streamlit's own upload limit
+  (`maxUploadSize`) to 40MB — high enough that no realistic phone photo
+  gets rejected before it even reaches the app's code, while still
+  guarding against something pathological (an accidentally-selected
+  video file, say) exhausting memory on a small hosting plan.
+- **`image_utils.py`** then downscales and re-compresses whatever comes
+  in — tested in this environment against a simulated 8000×6000 photo,
+  which compressed down to a few KB in about 3 seconds, no user
+  intervention needed at any point.
+- **HEIC/HEIF (iPhone's default photo format)** support is optional and
+  automatic: if `pillow-heif` is installed (it's in `requirements.txt`),
+  `image_utils` registers it with Pillow on import and HEIC files just
+  work; if it's ever missing for some reason, the app degrades
+  gracefully to JPEG/PNG/WEBP-only rather than crashing, and the
+  file-picker and error messages adjust themselves accordingly
+  (`image_utils.HEIC_SUPPORTED`). **Honest caveat:** `pillow-heif`
+  wasn't installable in this sandbox (no network access), so this
+  specific path is implemented against its well-documented, stable API
+  but not run end-to-end here — worth a real test upload from an iPhone
+  before assuming it's flawless.
 
 ## Photos and comments
 
@@ -329,28 +516,36 @@ extra dependency) and follows RFC 5545.
 - `event_comments` — one row per comment: event, author phone/name,
   text, created/updated timestamps. Flat, no reply-threading. Cascades
   on event delete. Editing is author-only; deleting is author-or-owner.
+- `event_links` — one row per link: event, adder phone/name, the URL,
+  and whatever `link_preview.py` could resolve for it (title,
+  description, domain, a compressed preview image). Capped at
+  `db.MAX_LINKS_PER_EVENT` (5) per event. Cascades on event delete.
+  Deleting is adder-or-owner, same pattern as photos.
 - `sessions` — token → phone/name, for the "stay signed in across a
   reload" feature above. Not tied to a specific trip.
 
 In v1, any joined member can add, edit, delete, or vote on **any** event
-on the trip (not just their own), and can add photos/comments to any
-event — that matches how most small-group trip planning actually works
-(whoever books the hotel adds it, but everyone can fix a typo, move an
-activity, vote it up/down, or drop in a photo). The two exceptions are
-narrower: only the comment's own author can edit its text, and only the
-**trip owner** can manage the invite list, remove members, edit the
+on the trip (not just their own), and can add photos/comments/links to
+any event — that matches how most small-group trip planning actually
+works (whoever books the hotel adds it, but everyone can fix a typo,
+move an activity, vote it up/down, or drop in a photo or a link). The
+two exceptions are narrower: only the comment's own author can edit its
+text, and only the **trip owner** can manage the invite list, remove
+members, edit the
 trip's name/destination/dates, or moderate (delete) someone else's
 photo/comment.
 
 ## Project structure
 
 ```
-app.py          Streamlit UI, screens, and page routing
-db.py           SQLite schema + all data access / access-control checks
-cloud_sync.py   Optional GitHub-backed backup/restore of trips.db
-image_utils.py  Photo resize/compression before storage
-ics_utils.py    Calendar (.ics) file generation, Google Calendar links
-styles.py       Fluid, mobile-first CSS + category colors/icons
+app.py                  Streamlit UI, screens, and page routing
+db.py                   SQLite schema + all data access / access-control checks
+cloud_sync.py           Optional GitHub-backed backup/restore of trips.db
+image_utils.py          Photo resize/compression before storage
+link_preview.py         SSRF-safe Open Graph link preview fetching
+ics_utils.py            Calendar (.ics) file generation, Google Calendar links
+styles.py               Fluid, mobile-first CSS + category/avatar colors
+.streamlit/config.toml  Raises Streamlit's upload size limit
 requirements.txt
 ```
 
@@ -416,10 +611,54 @@ than just reviewed:
   photo on a second click), and an HTML-injection risk in the styled
   cards (fixed by escaping all user-supplied text before it's
   interpolated into `unsafe_allow_html` blocks).
+- The new HTML-generating helpers (`avatar_html`, `category_badge_html`,
+  `relative_time`, `_stable_color_index`) were exercised directly:
+  correct output for normal names, a deliberate XSS-style name
+  (`<script>...`) confirmed to never leak an unescaped tag into the
+  page (the avatar only ever renders one truncated-then-escaped
+  character, so there's no way for a full injected tag to survive
+  regardless), unknown categories falling back to "Other", deterministic
+  color assignment across repeated calls, and `relative_time` checked
+  across every bucket (just now / minutes / hours / yesterday / days /
+  older) plus edge cases — empty input, unparseable input, and a
+  future timestamp from clock skew, which correctly clamps to "just
+  now" instead of a negative or garbled value.
+- A simulated 8000×6000 (very large, deliberately larger than a typical
+  phone photo) JPEG was run through `image_utils.compress_image_to_b64`
+  end to end to confirm the "no manual resizing" claim actually holds
+  under a worst-case input, not just a small test image.
+- `link_preview.py`'s URL validation was tested against real adversarial
+  input — `javascript:`, `file://`, `data:`, `ftp://`, mixed-case scheme
+  tricks — confirming each is rejected *before* any normalization
+  happens (not relying on a malformed hostname simply failing to
+  resolve, which is what an earlier draft accidentally depended on).
+  The SSRF host-safety check was tested directly against literal
+  addresses across every blocked range (loopback, RFC1918 private,
+  link-local — including the specific cloud-metadata address
+  `169.254.169.254` — reserved, multicast, both IPv4 and IPv6) versus
+  legitimate public IPs, without needing real network access since
+  literal IPs skip DNS entirely. The Open Graph HTML parser was tested
+  against realistic fixtures: full tag extraction, falling back to
+  `<title>` when there's no OG data, malformed/unclosed HTML not
+  crashing it, relative image URLs resolving correctly, and duplicate
+  meta tags keeping the first value. `fetch_preview` was tested
+  end-to-end against a mocked `requests` + DNS layer covering: a normal
+  successful fetch, a redirect chain being followed correctly, **a
+  redirect specifically aimed at the cloud metadata address being
+  blocked and that address never actually being requested**, a
+  non-HTML content type falling back gracefully, a connection error not
+  crashing anything, a redirect loop capped at `MAX_REDIRECTS` rather
+  than looping forever, and a 404 response falling back gracefully. The
+  preview card's HTML was tested against a page supplying a malicious
+  `og:title`/`og:description` (a `<script>` tag) and a URL crafted to
+  try to break out of the `href` attribute with a stray quote character
+  — both confirmed to end up as inert, escaped text.
 - Please still smoke-test `streamlit run app.py` yourself on a real
   phone before relying on this for a real trip — an actual browser
-  render, especially of the popover-during-auto-refresh behavior noted
-  above, is the one thing that couldn't be done here.
+  render, especially of the new card layout, the popover-during-auto-
+  refresh behavior noted above, a real HEIC upload from an iPhone, and
+  `link_preview.py` against real websites (their HTML is messier than
+  any test fixture), is the one thing that couldn't be done here.
 
 ## Roadmap (out of scope for v1)
 

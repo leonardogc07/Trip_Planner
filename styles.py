@@ -1,16 +1,21 @@
 """styles.py — mobile-first, fluid CSS injected once at app start.
 
-v2 notes: the original version fit fine on desktop but overflowed
-horizontally on real narrow phones (iPhone SE/XR, ~375-414 logical px).
-The root cause is a well-known Streamlit quirk: its column layout is
-CSS flexbox, and flex children default to `min-width: auto`, which
-means they refuse to shrink below their content's natural width — so
-a row of a few buttons/inputs can force the whole page wider than the
-viewport instead of wrapping or compressing. The fixes below force
-those flex children (and the widgets inside them) to actually respect
-the viewport, and use `clamp()` for fluid type/spacing instead of
-fixed px so the UI scales continuously with screen width rather than
-just "fitting" one target device.
+v3 notes — the "make it feel like Facebook/X" redesign: event cards
+moved from a plain button to `st.container(border=True)` (an official,
+documented Streamlit layout primitive) wrapping a proper post structure
+— avatar, name, relative timestamp, category badge, then a ghost-style
+action bar for votes/photos/comments. This replaces the old approach of
+an invisible marker span + a CSS *sibling* selector to color-code a
+bare button. That old technique worked, but it leaned on the exact
+shape of st.markdown's generated HTML, which isn't part of Streamlit's
+public API. The rule below instead keys off `stVerticalBlockBorderWrapper`
+— the testid Streamlit itself uses for the `border=True` feature — so
+it's tied to a documented feature rather than incidental DOM structure,
+and should be materially more future-proof.
+
+v2 notes (still true): the layout is fluid, not fixed-width, because a
+real Streamlit quirk breaks narrow phones otherwise — see the "core
+mobile-overflow fix" block below for why.
 """
 
 CATEGORY_META = {
@@ -21,6 +26,14 @@ CATEGORY_META = {
     "transport": {"icon": "🚗", "color": "#66BB6A", "label": "Transport"},
     "other":     {"icon": "📌", "color": "#95A5A6", "label": "Other"},
 }
+
+# Used for the little colored initial-avatars next to names (events,
+# comments) — a stable, deterministic pick per name (see app.py's
+# avatar_html), not tied to category at all.
+AVATAR_PALETTE = [
+    "#FF6B6B", "#4ECDC4", "#FFA94D", "#748FFC",
+    "#63E6BE", "#F783AC", "#94D82D", "#9775FA",
+]
 
 CSS = """
 <style>
@@ -97,7 +110,7 @@ div[data-testid="stImage"] img {
     border-radius: 10px;
 }
 
-/* Generic card */
+/* Generic card (used for the trip picker's "My Trips" list) */
 .tp-card {
     background: #FFFFFF;
     border-radius: 16px;
@@ -108,28 +121,54 @@ div[data-testid="stImage"] img {
     overflow-wrap: break-word;
 }
 
-/* --- Clickable event "cards" ---
-   These are just st.button now (not a raw HTML card) so tapping one
-   reliably opens edit mode on every browser/device — no fragile
-   click-overlay hacks. The invisible .tp-card-marker span rendered
-   right before each button, in the same st.container(), is how we
-   still get a colored left accent bar per category and left-aligned
-   text — without needing raw HTML inside the button label itself
-   (which Streamlit doesn't support).
+/* --- Event "post cards" ---
+   st.container(border=True) — an official Streamlit feature, not a
+   hack — gives each event a real card boundary. This just refines its
+   default styling (Streamlit's own border is a plain thin gray line)
+   to match the rest of the app: rounded, soft shadow, a touch more
+   breathing room. */
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    border-radius: 16px !important;
+    border-color: rgba(20,20,43,0.06) !important;
+    box-shadow: 0 2px 10px rgba(20,20,43,0.05);
+    margin-bottom: 12px;
+}
 
-   Deliberately a *sibling* selector (stMarkdown-with-marker + the
-   very next stButton), not an ancestor :has() match — an ancestor
-   match would also match every vertical block further up the tree
-   (the whole tab panel, etc.), which could style buttons far outside
-   this one event's card. The sibling form only ever touches exactly
-   the one button immediately following this one marker. */
-.tp-card-marker { display: none; }
-
-div[data-testid="stMarkdown"]:has(.tp-card-marker) + div[data-testid="stButton"] button {
+/* The event title acts as the edit button — it's the one stButton
+   that's a *direct* child of a bordered card's vertical block (every
+   other button in a card — votes, photo/comment popovers — is nested
+   one level deeper inside st.columns). That direct-child distinction
+   is what lets this rule only ever touch the title, safely, using an
+   official testid rather than incidental markup structure. */
+div[data-testid="stVerticalBlockBorderWrapper"] > div[data-testid="stVerticalBlock"]
+    > div[data-testid="stButton"] button {
     text-align: left;
     justify-content: flex-start;
-    box-shadow: 0 2px 8px rgba(20,20,43,0.06);
-    border-left: 5px solid #95A5A6; /* fallback; overridden per category below */
+    font-size: 1.02rem;
+    font-weight: 700;
+    padding-left: 0;
+    padding-right: 0;
+}
+
+/* --- Ghost/text-button action bar ---
+   Secondary buttons (votes when not yours, the photo/comment/voters
+   popover triggers, Cancel, Remove, etc.) get a light, borderless,
+   "app action bar" look instead of a heavy bordered pill — closer to
+   how Facebook/X render Like/Comment/Share. Primary buttons (an
+   active vote, Save, Add, Post) keep the filled gradient treatment
+   below, so the one you *did* is still the visually loud one. */
+div.stButton > button[kind="secondary"] {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #5A5A6E;
+    box-shadow: none;
+}
+div.stButton > button[kind="secondary"]:hover {
+    background: rgba(20,20,43,0.06);
+    color: #14142B;
+}
+div.stButton > button[kind="secondary"]:active {
+    background: rgba(20,20,43,0.12);
 }
 
 .tp-day-heading {
@@ -146,7 +185,7 @@ div[data-testid="stMarkdown"]:has(.tp-card-marker) + div[data-testid="stButton"]
     flex: 1; height: 1px; background: rgba(20,20,43,0.10);
 }
 
-/* Pills / badges */
+/* Pills / badges (member status, category tags on event cards) */
 .tp-pill {
     display: inline-block;
     padding: 2px 9px;
@@ -160,18 +199,19 @@ div[data-testid="stMarkdown"]:has(.tp-card-marker) + div[data-testid="stButton"]
 .tp-pill-invited { background: #FFF3E0; color: #C77700; }
 .tp-pill-owner { background: #EFE6FF; color: #7B2FF7; }
 
-/* Buttons — fluid padding/font so 3-4 across a row still fit narrow phones */
+/* Buttons — fluid padding/font so several across a row still fit narrow phones */
 div.stButton > button, div.stDownloadButton > button, div.stLinkButton > a {
     border-radius: 12px;
     font-weight: 600;
-    padding: 0.45rem clamp(0.4rem, 2.5vw, 1rem);
-    font-size: clamp(0.78rem, 3.4vw, 0.95rem);
+    padding: 0.45rem clamp(0.35rem, 2.2vw, 1rem);
+    font-size: clamp(0.76rem, 3.2vw, 0.95rem);
     white-space: normal;
     line-height: 1.2;
 }
 div.stButton > button[kind="primary"] {
     background: linear-gradient(135deg, #FF6B6B, #FF9F6B);
     border: none;
+    box-shadow: 0 2px 8px rgba(255,107,107,0.25);
 }
 
 /* Tabs — scroll horizontally instead of squeezing/overflowing the page */
@@ -188,6 +228,14 @@ button[data-baseweb="tab"] {
     white-space: nowrap;
 }
 
+/* Tighter, lighter dividers inside event cards (the default st.divider()
+   is a bit heavy/spacious for separating "post content" from its
+   action bar, or one comment from the next). */
+div[data-testid="stVerticalBlockBorderWrapper"] hr {
+    margin: 8px 0;
+    opacity: 0.5;
+}
+
 /* Empty state */
 .tp-empty {
     text-align: center;
@@ -202,16 +250,6 @@ button[data-baseweb="tab"] {
 }
 </style>
 """
-
-# Per-category left-border color on the clickable event card-button —
-# generated from CATEGORY_META so the two stay in sync automatically.
-_CATEGORY_BORDER_CSS = "<style>\n" + "\n".join(
-    f'div[data-testid="stMarkdown"]:has(.tp-card-marker[data-cat="{cat}"]) '
-    f'+ div[data-testid="stButton"] button {{ border-left: 5px solid {meta["color"]}; }}'
-    for cat, meta in CATEGORY_META.items()
-) + "\n</style>\n"
-
-CSS = CSS + _CATEGORY_BORDER_CSS
 
 
 def inject(st):
