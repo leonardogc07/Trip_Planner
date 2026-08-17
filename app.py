@@ -132,6 +132,30 @@ def show_flash():
         st.session_state["flash"] = None
 
 
+def form_key(base_name: str) -> str:
+    """
+    Generation-suffixed key for an st.form — the fix for forms staying
+    visibly filled-out after a successful submit, which reads as "did
+    that even work?" to the person using it. Streamlit's own
+    `clear_on_submit=True` clears the form on ANY submit, including a
+    failed validation — which would wipe out a mostly-filled-in form
+    over one typo, forcing a full re-type. Bumping this form's own key
+    (via clear_form, below) only after a *confirmed* success gets the
+    same "ready for the next one" reset without that downside: every
+    widget inside the form is torn down and recreated fresh the moment
+    the form's own key changes, without needing to individually
+    re-key each field.
+    """
+    gen = st.session_state.get(f"{base_name}_gen", 0)
+    return f"{base_name}_{gen}"
+
+
+def clear_form(base_name: str):
+    """Call right before st.rerun() on a successful submit — see form_key."""
+    gen_key = f"{base_name}_gen"
+    st.session_state[gen_key] = st.session_state.get(gen_key, 0) + 1
+
+
 # ==========================================================================
 # Small helpers
 # ==========================================================================
@@ -372,12 +396,13 @@ def render_trip_picker():
 
     with tabs[1]:
         st.caption("Got an invite code from your trip organizer? Enter it below.")
-        with st.form("join_form"):
+        with st.form(form_key("join_form")):
             code = st.text_input("Invite code", placeholder="e.g. F2HN6K").upper()
             join_submit = st.form_submit_button("Join trip", type="primary", use_container_width=True)
         if join_submit:
             ok, msg, trip_id = db.join_trip(code, st.session_state["phone"], st.session_state["name"])
             if ok:
+                clear_form("join_form")
                 st.session_state["trip_id"] = trip_id
                 _sync_trip_url()
                 flash("success", msg)
@@ -387,7 +412,7 @@ def render_trip_picker():
 
     with tabs[2]:
         st.caption("Create a new trip and invite your travel crew.")
-        with st.form("create_form"):
+        with st.form(form_key("create_form")):
             name_ = st.text_input("Trip name", placeholder="e.g. Lisbon Getaway")
             destination = st.text_input("Destination (optional)", placeholder="e.g. Lisbon, Portugal")
             dcols = st.columns(2)
@@ -408,6 +433,7 @@ def render_trip_picker():
                     end_date.isoformat() if end_date else None,
                     st.session_state["phone"], st.session_state["name"],
                 )
+                clear_form("create_form")
                 st.session_state["trip_id"] = trip_id
                 _sync_trip_url()
                 flash("success", f"Trip created! Invite code: {code}")
@@ -442,8 +468,8 @@ def render_event_form(trip_id, existing=None):
         default_start_date, default_start_time = datetime.date.today(), datetime.time(9, 0)
         default_end_date, default_end_time = None, None
 
-    form_key = f"event_form_{existing['id']}" if is_edit else "event_form_new"
-    with st.form(form_key):
+    form_widget_key = f"event_form_{existing['id']}" if is_edit else form_key("event_form_new")
+    with st.form(form_widget_key):
         title = st.text_input("What is it?", value=default_title, placeholder="e.g. Flight to Lisbon")
         cat_idx = st.selectbox("Category", range(len(cats)), format_func=lambda i: cat_labels[i], index=default_cat_idx)
         category = cats[cat_idx]
@@ -520,7 +546,7 @@ def render_event_form(trip_id, existing=None):
             if ok:
                 st.session_state["edit_event_id"] = None
                 st.session_state["confirm_delete_id"] = None
-                st.toast(msg, icon="✅")
+                st.toast(f"Saved '{title}'.", icon="✅")
             else:
                 st.error(msg)
         else:
@@ -529,7 +555,22 @@ def render_event_form(trip_id, existing=None):
                 location, notes, st.session_state["name"],
             )
             if ok:
-                st.toast(msg, icon="✅")
+                clear_form("event_form_new")
+                # Not inside a fragment (unlike most other actions in this
+                # app) — flash() shows as a prominent banner at the very
+                # top of the page on the next render, which is the closest
+                # this app can get to "direct the person's attention
+                # somewhere useful" without a working way to jump them to
+                # the Itinerary tab: Streamlit doesn't expose programmatic
+                # control over which tab is active, and a <script>-injected
+                # scroll/focus call wouldn't reliably run either — content
+                # set via unsafe_allow_html is inserted through innerHTML,
+                # and <script> tags inserted that way are well-established
+                # to not execute in browsers. Rather than ship a "fix" that
+                # likely silently does nothing, this sticks to what's
+                # actually verifiable: a clear, hard-to-miss confirmation
+                # plus a form that's visibly ready for the next entry.
+                flash("success", f"✅ Added '{title}' to the itinerary — see it in the Itinerary tab.")
             else:
                 st.error(msg)
         st.rerun()
@@ -912,7 +953,7 @@ def render_members_tab(trip_id):
         st.divider()
         st.markdown("##### Invite someone")
         st.caption("Add their phone number now — they'll be able to join with the invite code once you've added them.")
-        with st.form("invite_form"):
+        with st.form(form_key("invite_form")):
             new_phone = st.text_input("Their phone number")
             new_name = st.text_input("Their name")
             invite_submit = st.form_submit_button("Add to invite list", type="primary", use_container_width=True)
@@ -924,7 +965,8 @@ def render_members_tab(trip_id):
             else:
                 ok, msg = db.invite_member(trip_id, new_phone, new_name)
                 if ok:
-                    st.toast(msg, icon="✅")
+                    clear_form("invite_form")
+                    st.toast(f"Invited {new_name.strip()}! They'll see the trip once they join.", icon="✅")
                 else:
                     st.error(msg)
                 st.rerun()
@@ -1042,9 +1084,9 @@ def render_trip_workspace():
         st.rerun()
         return
 
-    back_col, _ = st.columns([1, 3])
+    back_col, _ = st.columns([2, 3])
     with back_col:
-        if st.button("← My trips"):
+        if st.button("← My trips", key="back_to_trips", use_container_width=True):
             st.session_state["trip_id"] = None
             st.session_state["edit_event_id"] = None
             st.session_state["confirm_delete_id"] = None

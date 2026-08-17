@@ -8,17 +8,28 @@ no expense splitting yet (see Roadmap).
 
 ## What's new in this revision
 
-1. **Links, with real preview cards.** Paste a URL onto an event and
-   it's fetched server-side for its title/description/image (Open
-   Graph data) and rendered as a clickable preview card that opens in a
-   new tab — not just dropped into the notes field as plain text. See
-   "Links" below for why a dedicated attachment type beat reusing
-   notes, and the SSRF protections that come with fetching a
-   user-supplied URL from the server.
+1. **The "← My trips" button is a real tap target now.** It was the
+   only button in the app missing `use_container_width=True`, leaving
+   it hugging its own text at a narrow width inside an already-narrow
+   column — genuinely small on a phone, not just visually modest. Fixed
+   that specific button, and added a 44px minimum height (Apple's HIG
+   minimum tap-target size) to every button app-wide as a baseline, so
+   this class of bug is harder to reintroduce elsewhere by accident.
+2. **Forms actually clear after you submit them.** Add an event, invite
+   someone, join or create a trip — the form now visibly resets instead
+   of sitting there still full of what you just typed, which read as
+   "did that even work?" See "Forms clearing after submit" below for
+   what this does and doesn't do (and an honest note on why "jump the
+   screen to somewhere useful" has real limits in Streamlit).
 
 <details>
-<summary>Earlier revisions (photo uploads, visual redesign, photos/comments, voting, live updates, persistent login, mobile layout, GitHub backup) — click to expand</summary>
+<summary>Earlier revisions (links, photo uploads, visual redesign, photos/comments, voting, live updates, persistent login, mobile layout, GitHub backup) — click to expand</summary>
 
+- **Links, with real preview cards.** Paste a URL onto an event and
+  it's fetched server-side for its title/description/image (Open
+  Graph data) and rendered as a clickable preview card that opens in a
+  new tab — see "Links" below, including the SSRF protections that
+  come with fetching a user-supplied URL from the server.
 - **Upload any photo, any size — no manual resizing.** Streamlit's own
   upload cap is now a generous 40MB (`.streamlit/config.toml`), and
   `image_utils.py` automatically downscales and compresses whatever
@@ -51,6 +62,46 @@ no expense splitting yet (see Roadmap).
 - **👍 / 👎 voting** with live counters — see "Data model".
 
 </details>
+
+## Forms clearing after submit
+
+Every "add something new" form (Add Event, Invite someone, Join a
+trip, Create a trip) now visibly resets after a successful submit,
+instead of sitting there full of what you just typed and leaving it
+ambiguous whether the click registered.
+
+**Why not just Streamlit's built-in `clear_on_submit=True`:** that
+option clears a form on *any* submit — including a failed one. For a
+multi-field form like Add Event, that means one small mistake (an
+empty title, an end time before the start time) would wipe out
+everything else you'd already filled in — category, date, location,
+notes — forcing a full re-type over a one-field fix. Instead, `app.py`
+has `form_key()` / `clear_form()`: each form's own Streamlit `key`
+carries a generation counter that only increments after a *confirmed*
+successful submit. Bumping a form's key makes Streamlit tear down and
+recreate every widget inside it fresh (empty) on the next render,
+without needing to individually re-key each field — but on a
+validation failure, the key stays exactly the same, so whatever was
+typed is still sitting right there to fix.
+
+**On "move the focus somewhere that makes sense" — the honest version:**
+Streamlit doesn't expose a way to programmatically switch which tab is
+active, and I didn't want to ship a `<script>`-based scroll/focus hack
+either — content added via `unsafe_allow_html` goes through
+`innerHTML`, and `<script>` tags inserted that way are well-established
+to simply not execute in browsers, so that "fix" would likely do
+nothing while looking like it does something. What's actually
+implemented: adding an event (the one action that happens on a
+*different* tab from where its effect shows up) now surfaces a
+prominent success banner — via the same `flash()` mechanism already
+used for "trip created"/"joined trip" — right above the tab bar, not a
+small toast easy to miss, explicitly telling you to check the
+Itinerary tab. Actions that happen inline on the same screen (inviting
+someone, voting, commenting) use a toast with the specific name/title
+in the message, which is the correct tool there since those actions
+run inside an auto-refreshing fragment where `flash()` wouldn't
+reliably show (a fragment-scoped rerun doesn't re-execute the part of
+the page `flash()` renders into).
 
 ## Links
 
@@ -653,12 +704,23 @@ than just reviewed:
   `og:title`/`og:description` (a `<script>` tag) and a URL crafted to
   try to break out of the `href` attribute with a stray quote character
   — both confirmed to end up as inert, escaped text.
+- `form_key`/`clear_form`'s generation-counter logic was tested against
+  a simulated `session_state`: the key stays identical across a failed
+  submit (confirming input would be preserved), changes after a
+  confirmed success (confirming Streamlit would render fresh empty
+  widgets), and per-form counters were confirmed independent of each
+  other (clearing one form's generation doesn't touch another's).
 - Please still smoke-test `streamlit run app.py` yourself on a real
   phone before relying on this for a real trip — an actual browser
   render, especially of the new card layout, the popover-during-auto-
-  refresh behavior noted above, a real HEIC upload from an iPhone, and
+  refresh behavior noted above, a real HEIC upload from an iPhone,
   `link_preview.py` against real websites (their HTML is messier than
-  any test fixture), is the one thing that couldn't be done here.
+  any test fixture), and the flash-banner/form-clearing behavior in a
+  live browser (the generation-counter logic is verified in isolation,
+  but Streamlit's actual widget-teardown-on-key-change behavior — the
+  mechanism this whole fix leans on — is documented behavior I'm
+  confident in, not something re-verifiable without a real browser
+  here), is the one thing that couldn't be done here.
 
 ## Roadmap (out of scope for v1)
 

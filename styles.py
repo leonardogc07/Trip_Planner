@@ -199,7 +199,11 @@ div.stButton > button[kind="secondary"]:active {
 .tp-pill-invited { background: #FFF3E0; color: #C77700; }
 .tp-pill-owner { background: #EFE6FF; color: #7B2FF7; }
 
-/* Buttons — fluid padding/font so several across a row still fit narrow phones */
+/* Buttons — fluid padding/font so several across a row still fit narrow
+   phones, with a minimum tap-target height (44px, Apple's Human
+   Interface Guidelines minimum) regardless of how small the label text
+   gets — a button that reads fine but is genuinely hard to hit with a
+   thumb is a real usability bug, not just a cosmetic one. */
 div.stButton > button, div.stDownloadButton > button, div.stLinkButton > a {
     border-radius: 12px;
     font-weight: 600;
@@ -207,6 +211,7 @@ div.stButton > button, div.stDownloadButton > button, div.stLinkButton > a {
     font-size: clamp(0.76rem, 3.2vw, 0.95rem);
     white-space: normal;
     line-height: 1.2;
+    min-height: 44px;
 }
 div.stButton > button[kind="primary"] {
     background: linear-gradient(135deg, #FF6B6B, #FF9F6B);
